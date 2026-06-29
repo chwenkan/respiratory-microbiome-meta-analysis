@@ -11,12 +11,12 @@ This study curated and uniformly analysed 67,759 respiratory 16S rRNA sequencing
 
 | Figure | Script |
 |---|---|
-| Fig. 1 | `Fig1_data_summary.R` |
-| Fig. 2 | `Fig2_site_specific_microbiome.R` |
-| Fig. 3 | `Fig3_project_effects_and_reproducibility.R` |
-| Fig. 4 | `Fig4_wedics_marker_selection.R` |
-| Fig. 5 | `Fig5_shared_sputum_dysbiosis.R` |
-| Fig. 6 | `Fig6_srmhi_validation.R` |
+| Fig. 1 | `Figure1.R` |
+| Fig. 2 | `Figure2.R` |
+| Fig. 3 | `Figure3.R` |
+| Fig. 4 | `Figure4.R` |
+| Fig. 5 | `Figure5.R` |
+| Fig. 6 | `Figure6.R` |
 
 ## Software requirements
 

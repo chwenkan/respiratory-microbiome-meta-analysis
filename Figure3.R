@@ -1,1030 +1,502 @@
+# Figure 3
+# Packages referenced (including embedded helpers): ANCOMBC, dplyr, pROC, phyloseq, scales, tibble, tidyr, tidyverse, vegan.
 
-###############################################################################
-# Global setup
-###############################################################################
-
-
-suppressPackageStartupMessages({
-  library(tidyverse)
-  library(ggplot2)
-  library(scales)
-  library(readr)
-  library(data.table)
-  library(phyloseq)
-  library(microbiome)
-  library(vegan)
-  library(ComplexHeatmap)
-  library(circlize)
-  library(grid)
-  library(patchwork)
-})
-
-set.seed(1234)
-
-project_root <- Sys.getenv("FIG3_PROJECT_ROOT", unset = ".")
-
-path_from_root <- function(...) {
-  file.path(project_root, ...)
+options(stringsAsFactors = FALSE)
+Sys.setenv(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+RAW_DIR <- normalizePath("data/raw", mustWork=FALSE)
+PROCESSED_DIR <- "data/processed"
+FIGURE_DIR <- "figures"
+for (d in c(PROCESSED_DIR, FIGURE_DIR, "data/models", "logs"))
+  dir.create(d, recursive=TRUE, showWarnings=FALSE)
+raw_file <- function(name) {
+  p <- file.path(RAW_DIR,name)
+  if(!file.exists(p)) stop("Required original input missing: ",p,call.=FALSE)
+  normalizePath(p,mustWork=TRUE)
 }
-
-paths <- list(
-  output_dir = path_from_root("figures", "draft"),
-  permanova_results = path_from_root("data", "processed", "main_effect_permanova_results.csv"),
-  phyloseq_main = path_from_root("data", "raw", "ps.16s_0105_new7.rds"),
-  phyloseq_matched = path_from_root("data", "raw", "ps.16s_1112_new6.rds"),
-  region_table = path_from_root("data", "raw", "16S_rigion.csv"),
-  study_table = path_from_root("data", "marker", "case_control_study_1112.txt"),
-  marker_results = path_from_root("data", "marker", "5_methos_10_prelevence_disease_correct_new2")
-)
-
-if (!dir.exists(paths$output_dir)) {
-  dir.create(paths$output_dir, recursive = TRUE)
+write_table <- function(x,path) {
+  dir.create(dirname(path),recursive=TRUE,showWarnings=FALSE)
+  utils::write.csv(as.data.frame(x),path,row.names=FALSE,na="")
 }
-
-input_paths <- paths[names(paths) != "output_dir"]
-missing_input_paths <- unlist(input_paths)[!file.exists(unlist(input_paths))]
-
-if (length(missing_input_paths) > 0) {
-  stop(
-    paste0(
-      "Missing input file(s). Please run this script from the project root, ",
-      "or set FIG3_PROJECT_ROOT to the folder containing data/ and figures/.\n\n",
-      paste(missing_input_paths, collapse = "\n")
-    )
-  )
+mean_finite <- function(x) if(any(is.finite(x))) mean(x[is.finite(x)]) else NA_real_
+read_final_ps <- function(path=raw_file("ps.16s_261029.rds"), genus=TRUE) {
+  ps <- readRDS(path)
+  if(!inherits(ps,"phyloseq")) stop("Expected a phyloseq object: ",path)
+  m <- as(phyloseq::sample_data(ps),"data.frame")
+  needed <- c("Project_ID","Body_Site","Phenotype")
+  if(!all(needed %in% names(m))) stop("Missing metadata: ",paste(setdiff(needed,names(m)),collapse=", "))
+  if(phyloseq::nsamples(ps)!=39841L || length(unique(na.omit(m$Project_ID)))!=325L)
+    stop("Wrong final dataset snapshot: expected 39,841 samples and 325 projects. Check the cleaned, deduplicated RDS.")
+  if(!genus) return(ps)
+  x <- as(phyloseq::otu_table(ps),"matrix")
+  if(!phyloseq::taxa_are_rows(ps)) x <- t(x)
+  if(any(!is.finite(x)) || any(x<0) || any(abs(x-round(x))>1e-6))
+    stop("The final input must contain nonnegative integer counts")
+  if(!"Genus" %in% phyloseq::rank_names(ps))
+    stop("Genus taxonomy is required for this workflow")
+  tx <- as(phyloseq::tax_table(ps),"matrix")
+  g <- trimws(as.character(tx[rownames(x),"Genus"]))
+  ok <- !is.na(g)&nzchar(g)&!tolower(g)%in%c("na","unknown","unclassified")
+  if(!all(ok)) message("Excluding ",sum(!ok)," rows without identifiable genus labels")
+  if(all(ok)&&!anyDuplicated(g)&&identical(rownames(x),g)) return(ps)
+  x <- rowsum(x[ok,,drop=FALSE],g[ok],reorder=FALSE)
+  if(!nrow(x)||any(colSums(x)<=0)) stop("Empty genus profiles after genus aggregation")
+  tt <- matrix(rownames(x),ncol=1,dimnames=list(rownames(x),"Genus"))
+  phyloseq::phyloseq(phyloseq::otu_table(x,taxa_are_rows=TRUE),
+    phyloseq::tax_table(tt),phyloseq::sample_data(m[colnames(x),,drop=FALSE]))
 }
-
-GLOBAL_BASE_SIZE <- 10
-GLOBAL_AXIS_SIZE <- 8
-GLOBAL_AXIS_ANGLE <- 45
-
-panel_combo_order <- c(
-  "AS-Sputum",
-  "TB-Sputum",
-  "COPD-Bronchus",
-  "CRS-Nasal",
-  "COVID-19-Throat",
-  "RSV-Nasopharynx"
-)
-
-comparison_levels <- c(
-  "Case-Control (within study)",
-  "Case-Case (between studies)",
-  "Control-Control (between studies)"
-)
-
-comparison_labels <- c(
-  "Case-Control (within study)" = "Case-Control",
-  "Case-Case (between studies)" = "Case-Case",
-  "Control-Control (between studies)" = "Control-Control"
-)
-
-comparison_colors <- c(
-  "Case-Control (within study)" = "#6C7BD0",
-  "Case-Case (between studies)" = "#E8733A",
-  "Control-Control (between studies)" = "#3C9E8F"
-)
-
-comparison_offsets <- c(
-  "Case-Control (within study)" = -0.25,
-  "Case-Case (between studies)" = 0,
-  "Control-Control (between studies)" = 0.25
-)
-
-pal_panel_a <- c(
-  "Project" = "#2E6EA5",
-  "Case_Or_Control" = "#9CC4DD"
-)
-
-pal_consistency <- c(
-  "Consistent" = "#3C9E8F",
-  "Inconsistent" = "#E8973A",
-  "Missing" = "#B0B7BF"
-)
-
-make_short_disease <- function(disease) {
-  dplyr::case_when(
-    disease %in% c("Asthma", "AS") ~ "AS",
-    disease %in% c("Tuberculosis", "TB") ~ "TB",
-    disease %in% c("Chronic Obstructive Pulmonary Disease", "COPD") ~ "COPD",
-    disease %in% c("Chronic Rhinosinusitis", "Chronic Rhinosinusitis without Nasal Polyps", "Rhinosinusitis", "CRS") ~ "CRS",
-    disease %in% c("COVID-19", "covid") ~ "COVID-19",
-    disease %in% c("Respiratory Syncytial Virus Infection", "RSV") ~ "RSV",
-    TRUE ~ as.character(disease)
-  )
+counts_metadata <- function(ps) {
+  x <- as(phyloseq::otu_table(ps),"matrix")
+  if(!phyloseq::taxa_are_rows(ps)) x <- t(x)
+  m <- as(phyloseq::sample_data(ps),"data.frame")
+  m$sample_id <- rownames(m)
+  stopifnot(!anyDuplicated(m$sample_id),all(m$sample_id%in%colnames(x)),!anyDuplicated(rownames(x)))
+  list(counts=x,meta=m)
 }
-
-make_combo_label <- function(disease, body_site) {
-  paste(make_short_disease(disease), body_site, sep = "-")
+read_project_classification <- function(path=raw_file("nine_combos_project_classification_261029.csv")) {
+  needed <- c("Combo","Disease","Body_Site","Project_ID","control_phenotypes")
+  for(enc in c("UTF-8-BOM","GB18030")) {
+    tab <- tryCatch(suppressWarnings(utils::read.csv(path,check.names=FALSE,
+                       fileEncoding=enc,colClasses="character")),error=function(e) NULL)
+    if(!is.null(tab)&&all(needed%in%names(tab))&&nrow(tab)>0&&all(stats::complete.cases(tab[,needed])))
+      return(tab[,needed,drop=FALSE])
+  }
+  lines <- readLines(path,encoding="bytes",warn=FALSE)
+  fields <- strsplit(lines,",",fixed=TRUE)
+  if(any(lengths(fields)<12L)) stop("Cannot parse classification CSV; export its five required fields as a clean UTF-8 CSV")
+  txt <- paste(vapply(fields,function(x) paste(x[seq_len(12)],collapse=","),character(1)),collapse="\n")
+  tab <- utils::read.csv(text=txt,check.names=FALSE,colClasses="character")
+  if(!all(needed%in%names(tab))) stop("Missing required classification fields")
+  tab[,needed,drop=FALSE]
 }
+load_case_control_cohorts <- function(ps=read_final_ps()) {
+  obj <- counts_metadata(ps); m <- obj$meta; x <- obj$counts
+  final <- utils::read.csv(raw_file("final_disease_site_counts_261029.csv"),
+             check.names=FALSE,fileEncoding="UTF-8-BOM")
+  needed <- c("Combo","Disease","Body_Site","retained_projects","include_3plus","projects_remaining")
+  if(!all(needed%in%names(final))) stop("Missing fields in final disease-site inventory: ",paste(setdiff(needed,names(final)),collapse=", "))
+  final <- final[as.logical(final$include_3plus)&final$projects_remaining>=3,,drop=FALSE]
+  if(nrow(final)!=6L) stop("Expected exactly six eligible disease-site combinations")
+  retained <- dplyr::bind_rows(lapply(seq_len(nrow(final)),function(i) {
+    z <- final[i,]; data.frame(Combo=z$Combo,Disease=z$Disease,Body_Site=z$Body_Site,
+      Project_ID=trimws(strsplit(as.character(z$retained_projects),";",fixed=TRUE)[[1]]))
+  }))
+  cl <- read_project_classification()
+  projects <- dplyr::inner_join(retained,cl,by=c("Combo","Disease","Body_Site","Project_ID"))
+  stopifnot(nrow(projects)==nrow(retained),!anyDuplicated(projects[c("Combo","Project_ID")]))
+  cases <- list(Asthma="Asthma",COPD="Chronic Obstructive Pulmonary Disease",
+    `COVID-19`="COVID-19",CRS=c("Chronic Rhinosinusitis","Chronic Rhinosinusitis without Nasal Polyps"),
+    Rhinosinusitis=c("Chronic Rhinosinusitis","Chronic Rhinosinusitis without Nasal Polyps"),Tuberculosis="Tuberculosis")
+  samples <- dplyr::bind_rows(lapply(seq_len(nrow(projects)),function(i) {
+    z<-projects[i,]; ca<-cases[[as.character(z$Disease)]]
+    co<-trimws(strsplit(as.character(z$control_phenotypes),";",fixed=TRUE)[[1]])
+    if(!length(ca)||!length(co)||anyNA(co)||any(!nzchar(co))||length(intersect(ca,co)))
+      stop("Ambiguous case/control definitions: ",z$Combo," / ",z$Project_ID)
+    ix <- which(m$Project_ID==z$Project_ID & m$Body_Site==z$Body_Site & m$Phenotype%in%c(ca,co))
+    a <- m[ix,,drop=FALSE]
+    a$Combo <- as.character(z$Combo); a$disease <- if(z$Disease=="CRS") "Rhinosinusitis" else as.character(z$Disease)
+    a$study <- as.character(z$Project_ID); a$group <- ifelse(a$Phenotype%in%ca,"case","control")
+    if(!setequal(unique(a$group),c("case","control"))) stop("No complete case-control group: ",z$Combo," / ",z$Project_ID)
+    a
+  }))
+  samples <- dplyr::distinct(samples,Combo,study,sample_id,.keep_all=TRUE)
+  stopifnot(all(samples$sample_id%in%colnames(x)),!anyDuplicated(samples[c("Combo","study","sample_id")]))
+  plan <- dplyr::summarise(dplyr::group_by(samples,Combo,disease,Body_Site),
+    studies=list(sort(unique(study),method="radix")),n_studies=dplyr::n_distinct(study),n_samples=dplyr::n(),.groups="drop")
+  plan <- dplyr::arrange(plan,disease,Body_Site)
+  stopifnot(nrow(plan)==6L,all(plan$n_studies>=3L))
+  list(counts=x,meta=m,samples=samples,plan=plan,projects=projects)
+}
+ANCOM_STRUCTURAL_ZERO <- identical(Sys.getenv("ANCOM_STRUCTURAL_ZERO","FALSE"),"TRUE")
+MIN_MEAN_RA <- as.numeric(Sys.getenv("ANCOM_MIN_MEAN_RA","0.00001"))
+if(!is.finite(MIN_MEAN_RA)||MIN_MEAN_RA<0) stop("Invalid ANCOM_MIN_MEAN_RA")
+ancom_effects <- function(x,group,min_ra=MIN_MEAN_RA) {
+  x <- round(as.matrix(x)); group <- factor(group,levels=c("control","case"))
+  empty <- tibble::tibble(taxon=character(),effect=numeric(),p_value=numeric(),q_value=numeric())
+  if(ncol(x)!=length(group)||anyNA(group)||length(unique(group))<2L) stop("Invalid case-control comparison")
+  if(any(!is.finite(x))||any(x<0)||any(colSums(x)<=0)) stop("Invalid ANCOM-BC2 input counts")
+  keep <- rowMeans(x>0)>=.10 & rowMeans(sweep(x,2,colSums(x),"/"))>=min_ra
+  x <- x[keep,,drop=FALSE]
+  if(nrow(x)) x<-x[apply(x,1,stats::var)>0,,drop=FALSE]
+  if(nrow(x)<2L) return(empty)
+  md <- data.frame(group=group,row.names=colnames(x))
+  fit <- ANCOMBC::ancombc2(phyloseq::phyloseq(phyloseq::otu_table(x,taxa_are_rows=TRUE),phyloseq::sample_data(md)),
+    tax_level=NULL,assay_name="counts",fix_formula="group",p_adj_method="BH",prv_cut=.10,lib_cut=0,s0_perc=.05,
+    group="group",struc_zero=ANCOM_STRUCTURAL_ZERO,pseudo_sens=TRUE,neg_lb=TRUE,alpha=.05,n_cl=1,
+    global=FALSE,pairwise=FALSE,dunnet=FALSE,trend=FALSE,verbose=FALSE)
+  r <- as.data.frame(fit$res,check.names=FALSE)
+  col <- function(pre) {
+    v <- grep(paste0("^",pre,"_.*groupcase$"),names(r),value=TRUE)
+    if(length(v)!=1L) stop("Unexpected ANCOM-BC2 coefficient: ",pre)
+    v[[1]]
+  }
+  tibble::tibble(taxon=as.character(r$taxon),effect=as.numeric(r[[col("lfc")]]),
+    p_value=as.numeric(r[[col("p")]]),q_value=as.numeric(r[[col("q")]]))
+}
+clr_profiles <- function(counts,ids,reference=rownames(counts)) {
+  stopifnot(all(ids%in%colnames(counts)),all(reference%in%rownames(counts)),length(reference)>0)
+  z<-log(counts[,ids,drop=FALSE]+.5)
+  t(sweep(z,2,colMeans(z[reference,,drop=FALSE]),"-"))
+}
+auc_binary <- function(y,p) {
+  if(length(unique(y))!=2L||any(!is.finite(p))) return(NA_real_)
+  as.numeric(pROC::auc(pROC::roc(as.integer(y),p,levels=c(0,1),direction="<",quiet=TRUE)))
+}
+pstar <- function(p) ifelse(is.na(p),"NA",ifelse(p<.001,"***",ifelse(p<.01,"**",ifelse(p<.05,"*","ns"))))
+###Fig3A
+library(phyloseq)
+library(ANCOMBC)
+library(tidyverse)
+library(vegan)
+library(scales)
+set.seed(20261106)
+dir.create("figures", showWarnings = FALSE, recursive = TRUE)
+dir.create("data/processed", showWarnings = FALSE, recursive = TRUE)
 
-require_columns <- function(df, cols, label) {
-  missing_cols <- setdiff(cols, colnames(df))
-  if (length(missing_cols) > 0) {
-    stop(label, " is missing required columns: ", paste(missing_cols, collapse = ", "))
+ps3 <- read_final_ps()
+stopifnot(inherits(ps3, "phyloseq"), phyloseq::nsamples(ps3) == 39841L)
+stopifnot("Project_ID" %in% colnames(as(phyloseq::sample_data(ps3), "data.frame")))
+stopifnot(dplyr::n_distinct(as(phyloseq::sample_data(ps3), "data.frame")$Project_ID) == 325L)
+if ("Genus" %in% phyloseq::rank_names(ps3)) {
+  tmp_genus <- as.character(phyloseq::tax_table(ps3)[, "Genus"])
+  if (anyDuplicated(tmp_genus)) {
+    ps3 <- phyloseq::subset_taxa(ps3, !is.na(Genus) & Genus != "")
+    ps3 <- phyloseq::tax_glom(ps3, taxrank = "Genus", NArm = TRUE)
+    phyloseq::taxa_names(ps3) <- make.unique(as.character(phyloseq::tax_table(ps3)[, "Genus"]))
   }
 }
-
-build_valid_studies <- function(cc.study) {
-  valid_studies_list <- list()
-
-  st_tb <- cc.study %>%
-    filter(Case == "Tuberculosis", Sequencing_Type == "16S") %>%
-    pull(study)
-  valid_studies_list[["Tuberculosis"]] <- data.frame(
-    study = setdiff(st_tb, c("cc.study45", "cc.study67", "cc.study11")),
-    Disease = "Tuberculosis"
-  )
-
-  st_cov <- cc.study %>%
-    filter(Case == "COVID-19", Sequencing_Type == "16S") %>%
-    pull(study)
-  valid_studies_list[["COVID-19"]] <- data.frame(
-    study = setdiff(st_cov, "cc.study48"),
-    Disease = "COVID-19"
-  )
-
-  st_ast <- cc.study %>%
-    filter(Case == "Asthma", Sequencing_Type == "16S") %>%
-    pull(study)
-  valid_studies_list[["Asthma"]] <- data.frame(
-    study = setdiff(st_ast, "cc.study45"),
-    Disease = "Asthma"
-  )
-
-  st_copd <- cc.study %>%
-    filter(Case == "Chronic Obstructive Pulmonary Disease", Sequencing_Type == "16S") %>%
-    pull(study)
-  valid_studies_list[["COPD"]] <- data.frame(
-    study = setdiff(st_copd, c("cc.study5", "cc.study19")),
-    Disease = "COPD"
-  )
-
-  st_crs <- cc.study %>%
-    filter(
-      Case %in% c("Chronic Rhinosinusitis", "Chronic Rhinosinusitis without Nasal Polyps"),
-      Sequencing_Type == "16S"
-    ) %>%
-    pull(study)
-  valid_studies_list[["CRS"]] <- data.frame(
-    study = st_crs,
-    Disease = "CRS"
-  )
-
-  st_rsv <- cc.study %>%
-    filter(Case == "Respiratory Syncytial Virus Infection", Sequencing_Type == "16S") %>%
-    pull(study)
-  valid_studies_list[["RSV"]] <- data.frame(
-    study = setdiff(st_rsv, "cc.study999"),
-    Disease = "RSV"
-  )
-
-  bind_rows(valid_studies_list) %>% distinct(study, .keep_all = TRUE)
+counts3 <- as(phyloseq::otu_table(ps3), "matrix")
+if (!phyloseq::taxa_are_rows(ps3)) counts3 <- t(counts3)
+meta3 <- data.frame(as(phyloseq::sample_data(ps3), "data.frame"), check.names = FALSE) %>%
+  tibble::rownames_to_column("sample_id")
+if ("Run" %in% names(meta3)) {
+  meta3$sample_id <- ifelse(meta3$Run %in% colnames(counts3),
+                           as.character(meta3$Run), meta3$sample_id)
 }
+cohort3 <- load_case_control_cohorts(ps3)
+samples3 <- cohort3$samples
+plan3 <- cohort3$plan %>% select(Combo,disease,Body_Site,n_studies,n_samples)
+write_table(plan3,"data/processed/Figure3_analysis_plan.csv")
 
-load_study_resources <- function(paths) {
-  cc.study <- read_tsv(paths$study_table, show_col_types = FALSE)
-  valid_study_df <- build_valid_studies(cc.study)
-  valid_meta <- valid_study_df %>% inner_join(cc.study, by = "study")
-  valid_combos <- valid_meta %>%
-    group_by(Disease, Body_Site) %>%
-    summarise(n_studies = n_distinct(study), .groups = "drop") %>%
-    filter(n_studies >= 3) %>%
-    mutate(Combo = make_combo_label(Disease, Body_Site)) %>%
-    filter(Combo %in% panel_combo_order)
-
-  list(
-    cc.study = cc.study,
-    valid_study_df = valid_study_df,
-    valid_meta = valid_meta,
-    valid_combos = valid_combos
-  )
+r2_list3 <- list()
+for (cmb in unique(samples3$Combo)) {
+  sm <- samples3 %>% filter(Combo == cmb) %>% arrange(sample_id)
+  if (n_distinct(sm$study) < 3 || n_distinct(sm$group) < 2) next
+  x <- counts3[, sm$sample_id, drop = FALSE]
+  depth <- colSums(x)
+  if (any(depth <= 0)) stop("Zero-depth samples in ", cmb)
+  x <- sweep(x, 2, depth, "/")
+  x <- x[rowSums(x) > 0, , drop = FALSE]
+  md <- data.frame(study = factor(sm$study), group = factor(sm$group, levels = c("control", "case")),
+                   row.names = sm$sample_id)
+  d <- vegan::vegdist(t(x), method = "bray")
+  fit <- vegan::adonis2(d ~ study + group, data = md, by = "margin", permutations = 999)
+  r2_list3[[cmb]] <- tibble(Combo = cmb, Effect = c("Project", "Case-Control"),
+    R2 = as.numeric(fit[c("study", "group"), "R2"]),
+    P_value = as.numeric(fit[c("study", "group"), "Pr(>F)"]))
 }
+a <- bind_rows(r2_list3) %>% mutate(Q = p.adjust(P_value, method = "BH"))
+stopifnot(nrow(a) > 0)
+write.csv(a, "data/processed/Figure3A_computed_PERMANOVA.csv", row.names = FALSE)
+a$Effect <- factor(a$Effect, levels = c("Project", "Case-Control"))
+pA <- ggplot(a, aes(x = Combo, y = 100 * R2, fill = Effect)) +
+  geom_col(position = position_dodge(0.72), width = 0.63) +
+  scale_fill_manual(values = c("Project" = "#2E6EA5", "Case-Control" = "#3C9E8F")) +
+  labs(x = NULL, y = expression(R^2 ~ "(%)"), fill = NULL) +
+  theme_bw(base_size = 10) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1), legend.position = "bottom")
+print(pA)
+ggsave("figures/Figure3A.pdf", pA, width = 9, height = 4.5)
 
-prepare_marker_results <- function(cc.study, valid_study_df, marker_path) {
-  cc.study2 <- cc.study %>% filter(Sequencing_Type == "16S")
-  marker_data <- read_rds(marker_path)
-
-  df_marker <- merge(cc.study2, marker_data, by = "study")
-  df_marker$lfc <- -1 * df_marker$lfc
-
-  df_marker %>%
-    group_by(Taxa, study) %>%
-    filter(qvalue_BH == min(qvalue_BH, na.rm = TRUE)) %>%
-    ungroup() %>%
-    mutate(
-      lfc = as.numeric(lfc),
-      qvalue_BH = as.numeric(qvalue_BH)
-    ) %>%
-    inner_join(valid_study_df, by = "study") %>%
-    mutate(
-      Disease_short = make_short_disease(Disease),
-      Combo = make_combo_label(Disease, Body_Site)
-    ) %>%
-    filter(Combo %in% panel_combo_order)
-}
-
-
-###############################################################################
-# Figure 3A
-###############################################################################
-
-build_panel_a <- function(paths) {
-  final_adonis_df <- read.csv(paths$permanova_results, check.names = FALSE)
-  require_columns(final_adonis_df, c("Analysis", "term", "R2", "Body_Site", "Disease", "FDR"), "PERMANOVA table")
-
-  plot_data_r2 <- final_adonis_df %>%
-    filter(Analysis == "Before_MMUPHin") %>%
-    mutate(
-      Term = ifelse(term == "Project_ID", "Project", term),
-      Group = make_combo_label(Disease, Body_Site),
-      R2_Percent = R2 * 100
-    ) %>%
-    filter(Term %in% c("Project", "Case_Or_Control"), Group %in% panel_combo_order) %>%
-    mutate(
-      Group = factor(Group, levels = panel_combo_order),
-      Term = factor(Term, levels = c("Project", "Case_Or_Control")),
-      sig_label = case_when(
-        FDR < 0.001 ~ "***",
-        FDR < 0.01 ~ "**",
-        FDR < 0.05 ~ "*",
-        TRUE ~ ""
-      )
-    )
-
-  if (nrow(plot_data_r2) == 0) {
-    stop("No rows remain for panel A after filtering.")
+###Fig3B
+studies3 <- samples3 %>% distinct(Combo, study)
+profile_list3 <- list()
+for (i in seq_len(nrow(studies3))) {
+  z <- studies3[i, ]
+  for (grp in c("case", "control")) {
+    ids <- samples3$sample_id[samples3$Combo == z$Combo & samples3$study == z$study & samples3$group == grp]
+    if (!length(ids)) next
+    x <- counts3[, ids, drop = FALSE]
+    x <- sweep(x, 2, colSums(x), "/")
+    profile_list3[[length(profile_list3) + 1]] <- tibble(
+      Combo = as.character(z$Combo), study = as.character(z$study), Group = grp,
+      Taxa = rownames(x), mean_abundance = rowMeans(x))
   }
-
-  ggplot(plot_data_r2, aes(x = Group, y = R2_Percent, fill = Term)) +
-    geom_col(
-      position = position_dodge(width = 0.75),
-      width = 0.65,
-      color = "black",
-      linewidth = 0.25
-    ) +
-    geom_text(
-      aes(label = sig_label),
-      position = position_dodge(width = 0.75),
-      vjust = -0.35,
-      size = 3.6,
-      fontface = "bold"
-    ) +
-    scale_fill_manual(
-      values = pal_panel_a,
-      breaks = c("Case_Or_Control", "Project"),
-      labels = c("Case Or Control", "Project")
-    ) +
-    scale_y_continuous(expand = expansion(mult = c(0, 0.08))) +
-    coord_cartesian(ylim = c(0, max(plot_data_r2$R2_Percent, na.rm = TRUE) * 1.18)) +
-    labs(x = NULL, y = expression(R^2 ~ "(%)"), fill = NULL) +
-    theme_bw(base_size = GLOBAL_BASE_SIZE) +
-    theme(
-      axis.text.x = element_text(angle = 35, hjust = 1, vjust = 1, size = GLOBAL_AXIS_SIZE),
-      axis.text.y = element_text(size = GLOBAL_AXIS_SIZE),
-      axis.title.y = element_text(size = GLOBAL_BASE_SIZE),
-      legend.position = "bottom",
-      legend.text = element_text(size = GLOBAL_AXIS_SIZE),
-      panel.grid.major.x = element_blank(),
-      panel.grid.minor = element_blank(),
-      plot.margin = margin(4, 4, 4, 4)
-    )
 }
-
-
-###############################################################################
-# Figure 3B and Figure 3C
-###############################################################################
-
-calc_top_jaccard <- function(df1, df2, top_n = 5) {
-  taxa1 <- df1 %>% arrange(desc(mean_abundance)) %>% slice_head(n = top_n) %>% pull(Taxa) %>% unique()
-  taxa2 <- df2 %>% arrange(desc(mean_abundance)) %>% slice_head(n = top_n) %>% pull(Taxa) %>% unique()
-  union_n <- length(union(taxa1, taxa2))
-  if (union_n == 0) return(NA_real_)
-  length(intersect(taxa1, taxa2)) / union_n
-}
-
-calc_all_spearman <- function(df1, df2) {
-  merged <- full_join(
-    df1 %>% dplyr::select(Taxa, mean_abundance),
-    df2 %>% dplyr::select(Taxa, mean_abundance),
-    by = "Taxa",
-    suffix = c(".x", ".y")
-  )
-
-  merged$mean_abundance.x[is.na(merged$mean_abundance.x)] <- 0
-  merged$mean_abundance.y[is.na(merged$mean_abundance.y)] <- 0
-
-  merged_filtered <- merged %>% filter(!(mean_abundance.x == 0 & mean_abundance.y == 0))
-  if (nrow(merged_filtered) < 5) return(NA_real_)
-  if (sd(merged_filtered$mean_abundance.x) == 0 || sd(merged_filtered$mean_abundance.y) == 0) return(NA_real_)
-
-  cor(merged_filtered$mean_abundance.x, merged_filtered$mean_abundance.y, method = "spearman")
-}
-
-get_star_label <- function(p) {
-  case_when(
-    is.na(p) ~ NA_character_,
-    p < 0.001 ~ "***",
-    p < 0.01 ~ "**",
-    p < 0.05 ~ "*",
-    TRUE ~ NA_character_
-  )
-}
-
-build_pairwise_values <- function(abund_df, combo_df) {
-  res_list <- list()
-
-  for (k in seq_len(nrow(combo_df))) {
-    t_dis <- combo_df$Disease[k]
-    t_sit <- combo_df$Body_Site[k]
-
-    df_curr <- abund_df %>% filter(Disease == t_dis, Body_Site == t_sit)
-    studies <- sort(unique(df_curr$study))
-    if (length(studies) < 1) next
-
-    combo_label <- make_combo_label(t_dis, t_sit)
-
-    for (s in studies) {
-      df_case <- df_curr %>% filter(study == s, Group == "Case")
-      df_ctrl <- df_curr %>% filter(study == s, Group == "Control")
-      res_list[[length(res_list) + 1]] <- data.frame(
-        Disease = t_dis,
-        Body_Site = t_sit,
-        Combo = combo_label,
-        study_1 = s,
-        study_2 = s,
-        Comparison = "Case-Control (within study)",
-        Jaccard = calc_top_jaccard(df_case, df_ctrl, top_n = 5),
-        Spearman = calc_all_spearman(df_case, df_ctrl)
-      )
-    }
-
-    if (length(studies) >= 2) {
-      for (pair in combn(studies, 2, simplify = FALSE)) {
-        s1 <- pair[1]
-        s2 <- pair[2]
-        df_case_1 <- df_curr %>% filter(study == s1, Group == "Case")
-        df_case_2 <- df_curr %>% filter(study == s2, Group == "Case")
-        df_ctrl_1 <- df_curr %>% filter(study == s1, Group == "Control")
-        df_ctrl_2 <- df_curr %>% filter(study == s2, Group == "Control")
-
-        res_list[[length(res_list) + 1]] <- data.frame(
-          Disease = t_dis,
-          Body_Site = t_sit,
-          Combo = combo_label,
-          study_1 = s1,
-          study_2 = s2,
-          Comparison = "Case-Case (between studies)",
-          Jaccard = calc_top_jaccard(df_case_1, df_case_2, top_n = 5),
-          Spearman = calc_all_spearman(df_case_1, df_case_2)
-        )
-
-        res_list[[length(res_list) + 1]] <- data.frame(
-          Disease = t_dis,
-          Body_Site = t_sit,
-          Combo = combo_label,
-          study_1 = s1,
-          study_2 = s2,
-          Comparison = "Control-Control (between studies)",
-          Jaccard = calc_top_jaccard(df_ctrl_1, df_ctrl_2, top_n = 5),
-          Spearman = calc_all_spearman(df_ctrl_1, df_ctrl_2)
-        )
-      }
+profiles3 <- bind_rows(profile_list3)
+write.csv(profiles3, "data/processed/Figure3_BC_study_group_mean_abundance.csv", row.names = FALSE)
+pair_list3 <- list()
+for (cmb in unique(studies3$Combo)) {
+  study_ids <- sort(unique(studies3$study[studies3$Combo == cmb]))
+  pairs <- list()
+  for (sid in study_ids) pairs[[length(pairs) + 1]] <- list(sid, sid, "Case-Control", "case", "control")
+  if (length(study_ids) >= 2) {
+    for (p in combn(study_ids, 2, simplify = FALSE)) {
+      pairs[[length(pairs) + 1]] <- list(p[1], p[2], "Case-Case", "case", "case")
+      pairs[[length(pairs) + 1]] <- list(p[1], p[2], "Control-Control", "control", "control")
     }
   }
-
-  bind_rows(res_list)
+  for (j in seq_along(pairs)) {
+    z <- pairs[[j]]
+    x <- profiles3 %>% filter(Combo == cmb, study == z[[1]], Group == z[[4]]) %>%
+      select(Taxa, x = mean_abundance)
+    y <- profiles3 %>% filter(Combo == cmb, study == z[[2]], Group == z[[5]]) %>%
+      select(Taxa, y = mean_abundance)
+    if (!nrow(x) || !nrow(y)) next
+    x5 <- x %>% arrange(desc(x), Taxa) %>% slice_head(n = 5) %>% pull(Taxa)
+    y5 <- y %>% arrange(desc(y), Taxa) %>% slice_head(n = 5) %>% pull(Taxa)
+    J <- length(intersect(x5, y5)) / length(union(x5, y5))
+    xy <- full_join(x, y, by = "Taxa") %>% mutate(x = replace_na(x, 0), y = replace_na(y, 0)) %>%
+      filter(x > 0 | y > 0)
+    rho <- if (nrow(xy) >= 5 && sd(xy$x) > 0 && sd(xy$y) > 0)
+      cor(xy$x, xy$y, method = "spearman") else NA_real_
+    pair_list3[[length(pair_list3) + 1]] <- tibble(Combo = cmb,
+      Study_1 = as.character(z[[1]]), Study_2 = as.character(z[[2]]),
+      Comparison = z[[3]], Jaccard = J, Spearman = rho)
+  }
 }
+pairs3 <- bind_rows(pair_list3)
+write.csv(pairs3, "data/processed/Figure3_BC_pairwise_values.csv", row.names = FALSE)
+comparison_levels3 <- c("Case-Control", "Case-Case", "Control-Control")
+pB <- ggplot(pairs3, aes(x = Combo, y = Jaccard, color = Comparison)) +
+  stat_summary(fun = mean, geom = "point", position = position_dodge(0.6), size = 2.6) +
+  stat_summary(fun.data = mean_sdl, fun.args = list(mult = 1), geom = "errorbar",
+               position = position_dodge(0.6), width = 0.15) +
+  scale_color_manual(values = c("Case-Control" = "#6C7BD0", "Case-Case" = "#E8733A",
+                                "Control-Control" = "#3C9E8F")) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(x = NULL, y = "Mean Jaccard similarity (top 5 genera)", color = NULL) +
+  theme_bw(base_size = 10) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1), legend.position = "bottom")
+print(pB)
+ggsave("figures/Figure3B.pdf", pB, width = 9, height = 4.5)
 
-build_sig_annotations_ttest <- function(value_col, raw_df, summary_df, y_upper = 1, step_increase = 0.07, text_increase = 0.015) {
-  combos <- unique(as.character(raw_df$Combo))
-  res_list <- list()
+###Fig3C
+pC <- ggplot(pairs3, aes(x = Combo, y = Spearman, color = Comparison)) +
+  stat_summary(fun = mean, geom = "point", position = position_dodge(0.6), size = 2.6, na.rm = TRUE) +
+  stat_summary(fun.data = mean_sdl, fun.args = list(mult = 1), geom = "errorbar",
+               position = position_dodge(0.6), width = 0.15, na.rm = TRUE) +
+  scale_color_manual(values = c("Case-Control" = "#6C7BD0", "Case-Case" = "#E8733A",
+                                "Control-Control" = "#3C9E8F")) +
+  coord_cartesian(ylim = c(-1, 1)) +
+  labs(x = NULL, y = "Mean Spearman correlation", color = NULL) +
+  theme_bw(base_size = 10) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1), legend.position = "bottom")
+print(pC)
+ggsave("figures/Figure3C.pdf", pC, width = 9, height = 4.5)
 
-  for (cmb in combos) {
-    df_sub <- raw_df %>%
-      filter(as.character(Combo) == cmb, !is.na(.data[[value_col]])) %>%
-      mutate(Comparison = factor(as.character(Comparison), levels = comparison_levels))
+###Fig3D
+marker_results3 <- list()
+for (i in seq_len(nrow(studies3))) {
+  z <- studies3[i, ]
+  sm <- samples3 %>% filter(Combo == z$Combo, study == z$study) %>% arrange(sample_id)
+  if (n_distinct(sm$group) < 2) next
+  rr <- ancom_effects(counts3[,sm$sample_id,drop=FALSE],sm$group)
+  marker_results3[[length(marker_results3)+1L]] <- tibble(
+    Combo=as.character(z$Combo),study=as.character(z$study),Taxa=rr$taxon,
+    lfc=rr$effect,p_value=rr$p_value,qvalue_BH=rr$q_value)
+}
+marker3 <- bind_rows(marker_results3)
+stopifnot(nrow(marker3) > 0, !anyDuplicated(marker3[c("Combo", "study", "Taxa")]))
+write.csv(marker3, "data/processed/Figure3_study_ANCOMBC2_all.csv", row.names = FALSE)
 
-    if (nrow(df_sub) == 0) next
+freq3 <- marker3 %>% filter(is.finite(qvalue_BH), qvalue_BH < 0.1) %>%
+  distinct(Combo, study, Taxa) %>% count(Taxa, name = "N_sig") %>%
+  arrange(desc(N_sig), Taxa) %>% slice_head(n = 50)
+stopifnot(nrow(freq3) > 0)
+top_taxa3 <- freq3$Taxa
+study_key3 <- samples3 %>% distinct(Combo, study)
+d_grid3 <- tidyr::crossing(study_key3, Taxa = top_taxa3) %>%
+  left_join(marker3, by = c("Combo", "study", "Taxa"))
+det3 <- list()
+for (i in seq_len(nrow(study_key3))) {
+  z <- study_key3[i, ]
+  ids <- samples3$sample_id[samples3$Combo == z$Combo & samples3$study == z$study]
+  present <- top_taxa3 %in% rownames(counts3)
+  observed <- rep(FALSE, length(top_taxa3))
+  observed[present] <- rowSums(counts3[top_taxa3[present], ids, drop = FALSE] > 0) > 0
+  det3[[i]] <- tibble(Combo = as.character(z$Combo), study = as.character(z$study),
+                      Taxa = top_taxa3, Detected = observed)
+}
+d_grid3 <- d_grid3 %>% left_join(bind_rows(det3), by = c("Combo", "study", "Taxa")) %>%
+  mutate(Significant = Detected & is.finite(qvalue_BH) & qvalue_BH < 0.1,
+         study_label = paste(Combo, study, sep = " | "),
+         Taxa = factor(Taxa, levels = rev(top_taxa3)))
+write.csv(d_grid3, "data/processed/Figure3D_marker_directions.csv", row.names = FALSE)
+pD <- ggplot(d_grid3, aes(x = study_label, y = Taxa, fill = lfc)) +
+  geom_tile(color = "#F2F2F2", linewidth = 0.25) +
+  geom_point(data = d_grid3 %>% filter(Significant), color = "black", size = 0.45) +
+  geom_text(data = d_grid3 %>% filter(!Detected), aes(label = "×"), size = 2.8) +
+  facet_grid(~ Combo, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "#0E5080", mid = "white", high = "#B2182B", midpoint = 0,
+                       na.value = "white") +
+  labs(x = NULL, y = NULL, fill = "ANCOM-BC2\nlog fold change") +
+  theme_bw(base_size = 8) +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(),
+        axis.text.y = element_text(face = "italic", size = 6), panel.grid = element_blank())
+print(pD)
+ggsave("figures/Figure3D.pdf", pD, width = 16, height = 10)
 
-    present_groups <- df_sub %>%
-      filter(!is.na(Comparison)) %>%
-      count(Comparison) %>%
-      filter(n >= 2) %>%
-      pull(Comparison) %>%
-      as.character()
+###Fig3E
+n_studies3 <- samples3 %>% distinct(Combo, study) %>% count(Combo, name = "N_studies")
+candidate3 <- marker3 %>% filter(is.finite(qvalue_BH),qvalue_BH < .10,is.finite(lfc),lfc!=0) %>% distinct(Combo,Taxa)
+e_detail3 <- marker3 %>% semi_join(candidate3,by=c("Combo","Taxa")) %>% filter(is.finite(lfc), lfc != 0) %>%
+  group_by(Combo, Taxa) %>% summarise(
+    N_present = n_distinct(study), N_positive = sum(lfc > 0),
+    N_negative = sum(lfc < 0), .groups = "drop") %>%
+  left_join(n_studies3, by = "Combo") %>%
+  mutate(Category = case_when(
+    N_positive > 0 & N_negative > 0 ~ "Inconsistent",
+    N_present < N_studies ~ "Missing",
+    TRUE ~ "Consistent"))
+write.csv(e_detail3, "data/processed/Figure3E_marker_consistency_detail.csv", row.names = FALSE)
+strict3 <- marker3 %>% semi_join(candidate3,by=c("Combo","Taxa")) %>% group_by(Combo,Taxa) %>%
+  summarise(N_significant_positive=sum(is.finite(lfc)&lfc>0&is.finite(qvalue_BH)&qvalue_BH<.10),
+            N_significant_negative=sum(is.finite(lfc)&lfc<0&is.finite(qvalue_BH)&qvalue_BH<.10),.groups="drop") %>%
+  left_join(n_studies3,by="Combo") %>% mutate(Strict_consistent=N_significant_positive==N_studies|N_significant_negative==N_studies)
+write_table(strict3,"data/processed/Figure3E_strict_significant_consistency.csv")
+write_table(e_detail3 %>% group_by(Combo) %>% summarise(N=n(),Proportion_consistent=mean(Category=="Consistent"),.groups="drop"),
+  "data/processed/Figure3E_consistency_summary.csv")
+e <- e_detail3 %>% count(Combo, Category, name = "N") %>%
+  tidyr::complete(Combo, Category = c("Consistent", "Missing", "Inconsistent"), fill = list(N = 0)) %>%
+  group_by(Combo) %>% mutate(Fraction = N / sum(N)) %>% ungroup() %>%
+  mutate(Category = factor(Category, levels = c("Consistent", "Missing", "Inconsistent")))
+pE <- ggplot(e, aes(x = Combo, y = Fraction, fill = Category)) +
+  geom_col(width = 0.7, color = "white") +
+  scale_fill_manual(values = c("Consistent" = "#3C9E8F", "Missing" = "#B0B7BF",
+                               "Inconsistent" = "#E8973A")) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(x = NULL, y = "Proportion of markers", fill = NULL) +
+  theme_bw(base_size = 10) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1), legend.position = "bottom")
+print(pE)
+ggsave("figures/Figure3E.pdf", pE, width = 9, height = 4.5)
 
-    if (length(present_groups) < 2) next
-
-    for (pair in combn(present_groups, 2, simplify = FALSE)) {
-      g1 <- pair[1]
-      g2 <- pair[2]
-      x1 <- df_sub %>% filter(as.character(Comparison) == g1) %>% pull(.data[[value_col]])
-      x2 <- df_sub %>% filter(as.character(Comparison) == g2) %>% pull(.data[[value_col]])
-      x1 <- x1[!is.na(x1)]
-      x2 <- x2[!is.na(x2)]
-
-      if (length(x1) < 2 || length(x2) < 2) next
-      if (sd(x1) == 0 && sd(x2) == 0) next
-
-      pval <- tryCatch(t.test(x1, x2, var.equal = FALSE)$p.value, error = function(e) NA_real_)
-      res_list[[length(res_list) + 1]] <- data.frame(Combo = cmb, group1 = g1, group2 = g2, p = pval)
+###Fig3F
+library(vegan)
+set.seed(20261129)
+required3f <- c("sample_id", "Project_ID", "Body_Site", "Phenotype", "Sex", "Country", "Age_Group")
+if (!all(required3f %in% colnames(meta3))) stop("Figure 3F requires Country, Age_Group, Sex and other matching fields in the 261029 RDS")
+match3 <- meta3 %>% mutate(
+  Age_Match = case_when(
+    Age_Group == "0-3" ~ "0-3",
+    Age_Group == "3-18" ~ "3-18",
+    Age_Group %in% c("18-35", "35-45", "45-60", "18-60") ~ "18-60",
+    Age_Group %in% c("60+", "65-75", "75+", "60-65") ~ "60+",
+    TRUE ~ NA_character_),
+  across(c(Project_ID, Body_Site, Phenotype, Sex, Country), as.character)) %>%
+  filter(!is.na(Age_Match), !is.na(Body_Site), !is.na(Phenotype),
+         !is.na(Project_ID), !is.na(Sex), !is.na(Country),
+         nzchar(trimws(Sex)), nzchar(trimws(Country)),
+         sample_id %in% colnames(counts3))
+if (!nrow(match3)) stop("No eligible matched samples for Figure 3F")
+case_groups3 <- list()
+job3 <- 0L
+for (proj3 in unique(match3$Project_ID)) {
+  one_project3 <- match3 %>% filter(Project_ID == proj3)
+  for (case_disease3 in setdiff(unique(one_project3$Phenotype), c("Health", "Control", "", NA_character_))) {
+    one_disease3 <- one_project3 %>% filter(Phenotype %in% c("Health", case_disease3)) %>%
+      mutate(TestGroup = factor(if_else(Phenotype == "Health", "Control", "Case"),
+                                levels = c("Control", "Case")))
+    candidate_keys3 <- one_disease3 %>%
+      distinct(Body_Site, Sex, Country, Age_Match)
+    for (kk3 in seq_len(nrow(candidate_keys3))) {
+      key3 <- candidate_keys3[kk3, ]
+      sub3 <- one_disease3 %>% filter(Body_Site == key3$Body_Site,
+          Sex == key3$Sex, Country == key3$Country, Age_Match == key3$Age_Match)
+      if (n_distinct(sub3$TestGroup) < 2 || nrow(sub3) < 10 || min(table(sub3$TestGroup)) < 2) next
+      if (anyDuplicated(sub3$sample_id)) stop("Non-independent samples in matched within-project subgroup")
+      ids3 <- sub3$sample_id
+      xrel3 <- counts3[, ids3, drop = FALSE]
+      if (any(colSums(xrel3) <= 0)) stop("Invalid sequencing depth in matched subgroup")
+      xrel3 <- sweep(xrel3, 2, colSums(xrel3), "/")
+      distance3 <- vegan::vegdist(t(xrel3), method = "bray")
+      model3 <- vegan::adonis2(distance3 ~ TestGroup,
+                               data = data.frame(TestGroup = sub3$TestGroup, row.names = ids3),
+                               permutations = 999)
+      job3 <- job3 + 1L
+      case_groups3[[job3]] <- tibble(Body_Site = as.character(key3$Body_Site),
+        Project_ID = proj3, Disease = case_disease3, Sex = as.character(key3$Sex),
+        Country = as.character(key3$Country), Age_Group = as.character(key3$Age_Match),
+        N = nrow(sub3), R2 = as.numeric(model3$R2[1]),
+        P = as.numeric(model3$`Pr(>F)`[1]))
     }
   }
-
-  stat_df <- bind_rows(res_list)
-  if (nrow(stat_df) == 0) return(data.frame())
-
-  stat_df <- stat_df %>% mutate(label = get_star_label(p)) %>% filter(!is.na(label))
-  if (nrow(stat_df) == 0) return(data.frame())
-
-  y_ref <- summary_df %>%
-    group_by(Combo) %>%
-    summarise(y_base = suppressWarnings(max(Mean_Value + SD, na.rm = TRUE)), .groups = "drop") %>%
-    mutate(
-      y_base = ifelse(is.infinite(y_base) | is.na(y_base), 0.80, y_base),
-      y_base = pmin(y_base, y_upper - 0.22)
-    )
-
-  combo_index_df <- data.frame(Combo = panel_combo_order, x_center = seq_along(panel_combo_order))
-
-  stat_df %>%
-    left_join(y_ref, by = "Combo") %>%
-    left_join(combo_index_df, by = "Combo") %>%
-    mutate(
-      group1 = factor(group1, levels = comparison_levels),
-      group2 = factor(group2, levels = comparison_levels)
-    ) %>%
-    group_by(Combo) %>%
-    arrange(p, .by_group = TRUE) %>%
-    mutate(
-      bracket_id = row_number(),
-      y = y_base + bracket_id * step_increase,
-      xstart = x_center + comparison_offsets[as.character(group1)],
-      xend = x_center + comparison_offsets[as.character(group2)],
-      xtext = (xstart + xend) / 2,
-      ytext = y + text_increase
-    ) %>%
-    ungroup()
 }
-
-plot_grouped_errorbar <- function(plot_df, sig_df = NULL, y_label, show_legend = TRUE) {
-  p <- ggplot(plot_df, aes(x = Combo, y = Mean_Value, color = Comparison)) +
-    geom_errorbar(
-      aes(ymin = pmax(Mean_Value - SD, 0), ymax = pmin(Mean_Value + SD, 1)),
-      width = 0.18,
-      linewidth = 0.55,
-      position = position_dodge(width = 0.5)
-    ) +
-    geom_point(size = 2.6, position = position_dodge(width = 0.5)) +
-    scale_color_manual(values = comparison_colors, breaks = comparison_levels, labels = comparison_labels, drop = FALSE) +
-    coord_cartesian(ylim = c(0, 1), clip = "off") +
-    labs(x = NULL, y = y_label, color = NULL) +
-    theme_bw(base_size = GLOBAL_BASE_SIZE) +
-    theme(
-      axis.text.x = element_text(angle = 35, hjust = 1, vjust = 1, size = GLOBAL_AXIS_SIZE),
-      axis.text.y = element_text(size = GLOBAL_AXIS_SIZE),
-      axis.title.y = element_text(size = GLOBAL_BASE_SIZE),
-      panel.grid.major.x = element_blank(),
-      panel.grid.minor = element_blank(),
-      legend.position = if (show_legend) "bottom" else "none",
-      legend.text = element_text(size = 7),
-      legend.key.width = unit(0.45, "cm"),
-      plot.margin = margin(4, 4, 4, 4)
-    )
-
-  if (!is.null(sig_df) && nrow(sig_df) > 0) {
-    p <- p +
-      geom_segment(data = sig_df, aes(x = xstart, xend = xend, y = y, yend = y), inherit.aes = FALSE, color = "black", linewidth = 0.45) +
-      geom_segment(data = sig_df, aes(x = xstart, xend = xstart, y = y - 0.012, yend = y), inherit.aes = FALSE, color = "black", linewidth = 0.45) +
-      geom_segment(data = sig_df, aes(x = xend, xend = xend, y = y - 0.012, yend = y), inherit.aes = FALSE, color = "black", linewidth = 0.45) +
-      geom_text(data = sig_df, aes(x = xtext, y = ytext, label = label), inherit.aes = FALSE, color = "black", size = 3.4)
-  }
-
-  p
+case3 <- bind_rows(case_groups3)
+if (!nrow(case3)) stop("No within-project case-control PERMANOVA results generated")
+case3$BH_q <- p.adjust(case3$P, method = "BH")
+write.csv(case3, "data/processed/Figure3F_within_project_261029.csv", row.names = FALSE)
+project_groups3 <- list()
+job3 <- 0L
+keys3 <- match3 %>% distinct(Phenotype, Body_Site, Sex, Country, Age_Match)
+for (kk3 in seq_len(nrow(keys3))) {
+  key3 <- keys3[kk3, ]
+  sub3 <- match3 %>% filter(Phenotype == key3$Phenotype,
+     Body_Site == key3$Body_Site, Sex == key3$Sex,
+     Country == key3$Country, Age_Match == key3$Age_Match)
+  projects_ok3 <- sub3 %>% count(Project_ID) %>% filter(n >= 10) %>% pull(Project_ID)
+  if (length(projects_ok3) < 2L) next
+  sub3 <- sub3 %>% filter(Project_ID %in% projects_ok3) %>%
+    group_by(Project_ID) %>% slice_sample(n = 10) %>% ungroup() %>%
+    arrange(Project_ID, sample_id)
+  if (anyDuplicated(sub3$sample_id)) stop("Duplicated sample in between-project subgroup")
+  ids3 <- sub3$sample_id
+  xrel3 <- counts3[, ids3, drop = FALSE]
+  if (any(colSums(xrel3) <= 0)) stop("Invalid sequencing depth in between-project subgroup")
+  xrel3 <- sweep(xrel3, 2, colSums(xrel3), "/")
+  distance3 <- vegan::vegdist(t(xrel3), method = "bray")
+  pm3 <- data.frame(Project_ID = factor(sub3$Project_ID), row.names = ids3)
+  model3 <- vegan::adonis2(distance3 ~ Project_ID, data = pm3, permutations = 999)
+  job3 <- job3 + 1L
+  project_groups3[[job3]] <- tibble(Body_Site = as.character(key3$Body_Site),
+    Disease = as.character(key3$Phenotype), Sex = as.character(key3$Sex),
+    Country = as.character(key3$Country), Age_Group = as.character(key3$Age_Match),
+    NProjects = length(projects_ok3), N = nrow(sub3),
+    R2 = as.numeric(model3$R2[1]), P = as.numeric(model3$`Pr(>F)`[1]))
 }
-
-build_panels_bc <- function(paths, resources) {
-  ps.16s <- read_rds(paths$phyloseq_main) %>% subset_samples(!is.na(Phenotype))
-  ps.rela <- microbiome::transform(ps.16s, "compositional")
-
-  otu_df <- as.data.frame(otu_table(ps.rela))
-  if (taxa_are_rows(ps.rela)) {
-    otu_df <- otu_df %>% rownames_to_column("Taxa")
-  } else {
-    otu_df <- t(otu_df) %>% as.data.frame() %>% rownames_to_column("Taxa")
-  }
-
-  meta_df <- microbiome::meta(ps.rela) %>% mutate(SampleID = Run)
-  otu_long <- otu_df %>% pivot_longer(cols = -Taxa, names_to = "SampleID", values_to = "Abundance")
-  df_long_all <- otu_long %>% left_join(meta_df, by = "SampleID")
-
-  study_abundance_list <- list()
-  valid_meta <- resources$valid_meta %>% filter(make_combo_label(Disease, Body_Site) %in% panel_combo_order)
-
-  for (i in seq_len(nrow(valid_meta))) {
-    sid <- valid_meta$study[i]
-    dis <- valid_meta$Disease[i]
-    sit <- valid_meta$Body_Site[i]
-    t_case <- valid_meta$Case[i]
-    t_ctrl <- valid_meta$Control[i]
-    pid <- valid_meta$Project_ID[i]
-
-    df_sub <- df_long_all %>% filter(Project_ID == pid, Body_Site == sit)
-    if (nrow(df_sub) == 0) next
-
-    study_abund <- df_sub %>%
-      filter(Phenotype %in% c(t_case, t_ctrl)) %>%
-      mutate(Group = ifelse(Phenotype == t_case, "Case", "Control")) %>%
-      group_by(Taxa, Group) %>%
-      summarise(mean_abundance = mean(Abundance, na.rm = TRUE), .groups = "drop") %>%
-      mutate(study = sid, Disease = dis, Body_Site = sit)
-
-    study_abundance_list[[sid]] <- study_abund
-  }
-
-  all_study_abundance <- bind_rows(study_abundance_list) %>%
-    mutate(Group = factor(Group, levels = c("Case", "Control"))) %>%
-    inner_join(resources$valid_combos %>% dplyr::select(Disease, Body_Site), by = c("Disease", "Body_Site"))
-
-  pairwise_values_df <- build_pairwise_values(all_study_abundance, resources$valid_combos) %>%
-    filter(Combo %in% panel_combo_order) %>%
-    mutate(
-      Comparison = factor(Comparison, levels = comparison_levels),
-      Combo = factor(Combo, levels = panel_combo_order)
-    )
-
-  combo_summary_by_comp <- pairwise_values_df %>%
-    group_by(Disease, Body_Site, Combo, Comparison) %>%
-    summarise(
-      n_jaccard = sum(!is.na(Jaccard)),
-      mean_jaccard = mean(Jaccard, na.rm = TRUE),
-      sd_jaccard = sd(Jaccard, na.rm = TRUE),
-      n_spearman = sum(!is.na(Spearman)),
-      mean_spearman = mean(Spearman, na.rm = TRUE),
-      sd_spearman = sd(Spearman, na.rm = TRUE),
-      .groups = "drop"
-    ) %>%
-    mutate(
-      mean_jaccard = ifelse(is.nan(mean_jaccard), NA_real_, mean_jaccard),
-      sd_jaccard = ifelse(is.nan(sd_jaccard), NA_real_, sd_jaccard),
-      mean_spearman = ifelse(is.nan(mean_spearman), NA_real_, mean_spearman),
-      sd_spearman = ifelse(is.nan(sd_spearman), NA_real_, sd_spearman),
-      Combo = factor(as.character(Combo), levels = panel_combo_order),
-      Comparison = factor(as.character(Comparison), levels = comparison_levels)
-    )
-
-  plot_df_jaccard <- combo_summary_by_comp %>%
-    transmute(Disease, Body_Site, Combo, Comparison, Mean_Value = mean_jaccard, SD = sd_jaccard, N = n_jaccard)
-
-  plot_df_spearman <- combo_summary_by_comp %>%
-    transmute(Disease, Body_Site, Combo, Comparison, Mean_Value = mean_spearman, SD = sd_spearman, N = n_spearman)
-
-  sig_anno_jaccard <- build_sig_annotations_ttest("Jaccard", pairwise_values_df, plot_df_jaccard, y_upper = 1)
-  sig_anno_spearman <- build_sig_annotations_ttest("Spearman", pairwise_values_df, plot_df_spearman, y_upper = 1)
-
-  pB <- plot_grouped_errorbar(plot_df_jaccard, sig_anno_jaccard, "Mean Jaccard similarity (Top 5 taxa)", show_legend = TRUE)
-  pC <- plot_grouped_errorbar(plot_df_spearman, sig_anno_spearman, "Mean Spearman correlation", show_legend = FALSE)
-
-  write_tsv(pairwise_values_df, file.path(paths$output_dir, "Figure3_BC_pairwise_values.tsv"))
-  write_tsv(combo_summary_by_comp, file.path(paths$output_dir, "Figure3_BC_summary.tsv"))
-
-  list(B = pB, C = pC)
+project3 <- bind_rows(project_groups3)
+if (!nrow(project3)) stop("No between-project PERMANOVA results generated")
+project3$BH_q <- p.adjust(project3$P, method = "BH")
+write.csv(project3, "data/processed/Figure3F_between_project_261029.csv", row.names = FALSE)
+if (nrow(case3) != 56L || nrow(project3) != 24L) {
+  stop("Figure 3F matched subgroup count differs from final analysis (within=",
+       nrow(case3), ", between=", nrow(project3), "). Confirm the exact original inclusion/matching criteria")
 }
-
-
-###############################################################################
-# Figure 3D
-###############################################################################
-
-build_panel_d <- function(marker_df, paths) {
-  df_all <- marker_df %>%
-    mutate(
-      Disease_Body_Site = paste(Disease_short, Body_Site, sep = " | "),
-      Study_ID = paste(Disease_short, Body_Site, study, sep = " | ")
-    ) %>%
-    group_by(Disease, Body_Site, Combo) %>%
-    filter(n_distinct(study) >= 3) %>%
-    ungroup() %>%
-    filter(Combo %in% panel_combo_order)
-
-  df_sig_all <- df_all %>% filter(qvalue_BH < 0.1)
-
-  taxa_freq <- df_sig_all %>%
-    distinct(Taxa, Study_ID) %>%
-    count(Taxa, name = "freq") %>%
-    arrange(desc(freq))
-
-  if (nrow(taxa_freq) == 0) {
-    stop("No significant taxa are available for panel D.")
-  }
-
-  top_taxa <- taxa_freq %>% slice_head(n = 50) %>% pull(Taxa)
-
-  lfc_mat <- df_all %>%
-    filter(Taxa %in% top_taxa) %>%
-    dplyr::select(Taxa, Study_ID, lfc) %>%
-    distinct(Taxa, Study_ID, .keep_all = TRUE) %>%
-    pivot_wider(names_from = Study_ID, values_from = lfc) %>%
-    column_to_rownames("Taxa") %>%
-    as.matrix()
-
-  sig_mat <- df_sig_all %>%
-    filter(Taxa %in% top_taxa) %>%
-    mutate(sig = ifelse(qvalue_BH < 0.1, 1, NA)) %>%
-    dplyr::select(Taxa, Study_ID, sig) %>%
-    distinct(Taxa, Study_ID, .keep_all = TRUE) %>%
-    pivot_wider(names_from = Study_ID, values_from = sig) %>%
-    column_to_rownames("Taxa") %>%
-    as.matrix()
-
-  missing_cols <- setdiff(colnames(lfc_mat), colnames(sig_mat))
-  if (length(missing_cols) > 0) {
-    add_mat <- matrix(NA, nrow = nrow(sig_mat), ncol = length(missing_cols))
-    rownames(add_mat) <- rownames(sig_mat)
-    colnames(add_mat) <- missing_cols
-    sig_mat <- cbind(sig_mat, add_mat)
-  }
-  sig_mat <- sig_mat[, colnames(lfc_mat), drop = FALSE]
-
-  missing_rows <- setdiff(rownames(lfc_mat), rownames(sig_mat))
-  if (length(missing_rows) > 0) {
-    add_mat <- matrix(NA, nrow = length(missing_rows), ncol = ncol(sig_mat))
-    rownames(add_mat) <- missing_rows
-    colnames(add_mat) <- colnames(sig_mat)
-    sig_mat <- rbind(sig_mat, add_mat)
-  }
-  sig_mat <- sig_mat[rownames(lfc_mat), , drop = FALSE]
-
-  study_anno <- tibble(Study_ID = colnames(lfc_mat)) %>%
-    separate(Study_ID, into = c("Disease", "Body_Site", "Study"), sep = " \\| ", remove = FALSE) %>%
-    mutate(
-      Combo = paste(Disease, Body_Site, sep = "-"),
-      Combo = factor(Combo, levels = panel_combo_order)
-    )
-
-  study_order <- study_anno %>% arrange(Combo, Study) %>% pull(Study_ID)
-  lfc_mat <- lfc_mat[, study_order, drop = FALSE]
-  sig_mat <- sig_mat[, study_order, drop = FALSE]
-  study_anno <- study_anno %>% arrange(Combo, Study)
-
-  taxa_order <- taxa_freq %>% filter(Taxa %in% rownames(lfc_mat)) %>% arrange(desc(freq)) %>% pull(Taxa)
-  lfc_mat <- lfc_mat[taxa_order, , drop = FALSE]
-  sig_mat <- sig_mat[taxa_order, , drop = FALSE]
-
-  lfc_max <- max(abs(lfc_mat), na.rm = TRUE)
-  if (!is.finite(lfc_max) || lfc_max == 0) lfc_max <- 1
-
-  col_fun <- colorRamp2(c(-lfc_max, 0, lfc_max), c("#0E5080", "white", "#B2182B"))
-  column_split <- study_anno$Combo
-  column_labels <- study_anno$Study
-
-  ht <- Heatmap(
-    lfc_mat,
-    name = "Log fold change",
-    col = col_fun,
-    na_col = "white",
-    cluster_rows = FALSE,
-    cluster_columns = FALSE,
-    row_names_side = "left",
-    column_names_side = "bottom",
-    show_row_names = TRUE,
-    show_column_names = TRUE,
-    row_names_gp = gpar(fontsize = 5.5, fontface = "italic"),
-    column_names_gp = gpar(fontsize = 5.5),
-    column_names_rot = 45,
-    column_labels = column_labels,
-    column_split = column_split,
-    column_title_gp = gpar(fontsize = 7, fontface = "bold"),
-    column_gap = unit(1.4, "mm"),
-    border = "black",
-    rect_gp = gpar(col = "grey92", lwd = 0.35),
-    heatmap_legend_param = list(
-      direction = "horizontal",
-      title_position = "topcenter",
-      border = "black",
-      legend_width = unit(3.0, "cm")
-    ),
-    cell_fun = function(j, i, x, y, w, h, fill) {
-      if (is.na(lfc_mat[i, j])) {
-        grid.segments(x0 = x - 0.33 * w, y0 = y - 0.33 * h, x1 = x + 0.33 * w, y1 = y + 0.33 * h, gp = gpar(col = "grey60", lwd = 0.55))
-        grid.segments(x0 = x - 0.33 * w, y0 = y + 0.33 * h, x1 = x + 0.33 * w, y1 = y - 0.33 * h, gp = gpar(col = "grey60", lwd = 0.55))
-      }
-      if (!is.na(sig_mat[i, j]) && sig_mat[i, j] == 1) {
-        grid.circle(x = x, y = y, r = unit(0.23, "mm"), gp = gpar(fill = "black", col = NA))
-      }
-    }
-  )
-
-  ht_grob <- grid.grabExpr(draw(ht, heatmap_legend_side = "bottom", newpage = TRUE))
-  wrap_elements(full = ht_grob)
+f3 <- bind_rows(
+  case3 %>% transmute(Site = Body_Site, Effect = "Case-Control", R2, BH_q),
+  project3 %>% transmute(Site = Body_Site, Effect = "Project", R2, BH_q)) %>%
+  mutate(Effect = factor(Effect, levels = c("Case-Control", "Project")))
+summary3f <- f3 %>% group_by(Site, Effect) %>%
+  summarise(Median = median(R2), Q25 = quantile(R2, .25), Q75 = quantile(R2, .75),
+            Nsig = sum(BH_q < 0.05), Total = n(), .groups = "drop") %>%
+  mutate(Label = paste0(Nsig, "/", Total))
+tests3f <- list()
+for (site3 in sort(unique(f3$Site))) {
+  x3 <- f3$R2[f3$Site == site3 & f3$Effect == "Case-Control"]
+  y3 <- f3$R2[f3$Site == site3 & f3$Effect == "Project"]
+  tests3f[[site3]] <- tibble(Site = site3, P = if (length(x3) >= 2 && length(y3) >= 2)
+    wilcox.test(x3, y3, exact = TRUE, alternative = "two.sided")$p.value else NA_real_)
 }
-
-
-###############################################################################
-# Figure 3E
-###############################################################################
-
-build_panel_e <- function(marker_df) {
-  df_filtered <- marker_df %>%
-    group_by(Disease, Body_Site, Combo) %>%
-    mutate(study_count = as.integer(n_distinct(study))) %>%
-    ungroup() %>%
-    filter(study_count >= 3, Combo %in% panel_combo_order)
-
-  df_state <- df_filtered %>%
-    mutate(State = case_when(
-      qvalue_BH < 0.05 & lfc > 0 ~ "SU",
-      qvalue_BH < 0.05 & lfc < 0 ~ "SD",
-      qvalue_BH >= 0.05 & lfc > 0 ~ "NU",
-      qvalue_BH >= 0.05 & lfc < 0 ~ "ND",
-      TRUE ~ NA_character_
-    )) %>%
-    filter(!is.na(State))
-
-  df_all_wide <- df_state %>%
-    group_by(Taxa, Disease, Body_Site, Combo) %>%
-    summarise(
-      SU = any(State == "SU"),
-      SD = any(State == "SD"),
-      NU = any(State == "NU"),
-      ND = any(State == "ND"),
-      obs_count = n_distinct(study),
-      total_studies = study_count[1],
-      .groups = "drop"
-    ) %>%
-    filter(SU | SD | NU | ND) %>%
-    mutate(
-      Missing = obs_count < total_studies,
-      Category = case_when(
-        (SU | NU) & (SD | ND) ~ "Inconsistent",
-        Missing ~ "Missing",
-        TRUE ~ "Consistent"
-      ),
-      Category = factor(Category, levels = names(pal_consistency)),
-      Combo = factor(Combo, levels = panel_combo_order)
-    )
-
-  df_bar <- df_all_wide %>%
-    count(Combo, Category) %>%
-    group_by(Combo) %>%
-    mutate(Proportion = n / sum(n)) %>%
-    ungroup()
-
-  ggplot(df_bar, aes(x = Combo, y = Proportion, fill = Category)) +
-    geom_col(position = "fill", width = 0.72, color = "white", linewidth = 0.25) +
-    scale_fill_manual(values = pal_consistency, drop = FALSE) +
-    scale_y_continuous(labels = percent_format(accuracy = 1), expand = expansion(mult = c(0, 0.02))) +
-    labs(x = NULL, y = "Proportion (%)", fill = NULL) +
-    theme_bw(base_size = GLOBAL_BASE_SIZE) +
-    theme(
-      axis.text.x = element_text(angle = 35, hjust = 1, vjust = 1, size = GLOBAL_AXIS_SIZE),
-      axis.text.y = element_text(size = GLOBAL_AXIS_SIZE),
-      axis.title.y = element_text(size = GLOBAL_BASE_SIZE),
-      legend.position = "bottom",
-      legend.text = element_text(size = 7),
-      panel.grid.major.x = element_blank(),
-      panel.grid.minor = element_blank(),
-      plot.margin = margin(4, 4, 4, 4)
-    )
-}
-
-
-###############################################################################
-# Figure 3F
-###############################################################################
-
-build_panel_f <- function(paths) {
-  ps.meta <- read_rds(paths$phyloseq_matched) %>% subset_samples(!is.na(Phenotype))
-  sam <- as(sample_data(ps.meta), "data.frame")
-  sam$Sample_ID <- rownames(sam)
-
-  region_df <- read.csv(paths$region_table, check.names = FALSE)
-  sam <- left_join(sam, region_df[, c("BioSample", "X16sV")], by = c("BioSample" = "BioSample"))
-
-  sam <- sam %>%
-    mutate(
-      Age_Group = case_when(
-        Age_Group %in% c("0-3") ~ "0-3",
-        Age_Group %in% c("3-18") ~ "3-18",
-        Age_Group %in% c("18-35", "35-45", "45-60") ~ "18-60",
-        Age_Group %in% c("65-75", "75+") ~ "60+",
-        TRUE ~ as.character(Age_Group)
-      ),
-      Age_Group = factor(Age_Group, levels = c("0-3", "3-18", "18-60", "60+"))
-    )
-
-  covariates_to_control <- c("Phenotype", "Body_Site", "Sex", "X16sV", "Country", "Age_Group")
-
-  sam_clean <- sam %>%
-    drop_na(all_of(covariates_to_control), Project_ID) %>%
-    unite("Strata", all_of(covariates_to_control), remove = FALSE, sep = "_")
-
-  valid_combinations <- sam_clean %>%
-    group_by(Strata, Project_ID) %>%
-    summarise(Sample_Count = n(), .groups = "drop") %>%
-    filter(Sample_Count >= 10)
-
-  valid_strata <- valid_combinations %>%
-    group_by(Strata) %>%
-    summarise(Project_Count = n_distinct(Project_ID), .groups = "drop") %>%
-    filter(Project_Count >= 2) %>%
-    pull(Strata)
-
-  sam_matched <- sam_clean %>%
-    inner_join(
-      valid_combinations %>% filter(Strata %in% valid_strata) %>% dplyr::select(Strata, Project_ID),
-      by = c("Strata", "Project_ID")
-    ) %>%
-    group_by(Strata, Project_ID) %>%
-    slice_sample(n = 10) %>%
-    ungroup() %>%
-    droplevels()
-
-  adonis_results_list <- list()
-  strata_to_test <- unique(sam_matched$Strata)
-
-  for (current_strata in strata_to_test) {
-    sub_meta <- sam_matched %>% filter(Strata == current_strata)
-    n_projects <- n_distinct(sub_meta$Project_ID)
-    n_samples <- nrow(sub_meta)
-
-    if (n_projects < 2 || n_samples < 6) next
-
-    ps_sub <- prune_samples(unique(sub_meta$Sample_ID), ps.meta)
-    ps_sub <- filter_taxa(ps_sub, function(x) sum(x) > 0, TRUE)
-
-    actual_samples <- sample_names(ps_sub)
-    sub_meta_aligned <- sub_meta %>%
-      filter(Sample_ID %in% actual_samples) %>%
-      distinct(Sample_ID, .keep_all = TRUE) %>%
-      as.data.frame()
-
-    rownames(sub_meta_aligned) <- sub_meta_aligned$Sample_ID
-    sub_meta_aligned <- sub_meta_aligned[actual_samples, ]
-
-    n_projects_aligned <- n_distinct(sub_meta_aligned$Project_ID)
-    if (n_projects_aligned < 2) next
-
-    dist_bray <- phyloseq::distance(ps_sub, method = "bray")
-    set.seed(123)
-    ad_res <- adonis2(dist_bray ~ Project_ID, data = sub_meta_aligned, permutations = 999)
-
-    adonis_results_list[[current_strata]] <- data.frame(
-      Strata = current_strata,
-      Sample_Size = n_samples,
-      Project_Count = n_projects,
-      Projects_Included = paste(unique(sub_meta$Project_ID), collapse = ", "),
-      Adonis_R2 = ad_res$R2[1],
-      P_value = ad_res$`Pr(>F)`[1]
-    )
-  }
-
-  final_adonis_summary <- bind_rows(adonis_results_list)
-  if (nrow(final_adonis_summary) == 0) {
-    stop("No matched subgroups are available for panel F.")
-  }
-
-  final_adonis_summary <- final_adonis_summary %>%
-    mutate(P_adj_BH = p.adjust(P_value, method = "BH")) %>%
-    arrange(P_value)
-
-  strata_key <- sam_matched %>%
-    distinct(Strata, Phenotype, Body_Site, Sex, X16sV, Country, Age_Group) %>%
-    mutate(across(c(Phenotype, Body_Site, Sex, X16sV, Country, Age_Group), as.character))
-
-  plot_data <- final_adonis_summary %>%
-    arrange(desc(Adonis_R2), P_value) %>%
-    mutate(
-      Group_ID = paste0("G", row_number()),
-      R2_Percent = Adonis_R2 * 100,
-      Significance = case_when(
-        P_adj_BH < 0.01 ~ "p.adj < 0.01",
-        P_adj_BH < 0.05 ~ "p.adj < 0.05",
-        TRUE ~ "Not significant"
-      ),
-      Significance = factor(Significance, levels = c("p.adj < 0.01", "p.adj < 0.05", "Not significant")),
-      Project_Label = as.character(Project_Count)
-    ) %>%
-    left_join(strata_key, by = "Strata")
-
-  plot_data$Group_ID <- factor(plot_data$Group_ID, levels = plot_data$Group_ID)
-
-  group_caption_table <- plot_data %>%
-    transmute(
-      Group_ID = as.character(Group_ID),
-      Disease_status = Phenotype,
-      Site = Body_Site,
-      Sex = Sex,
-      Sequencing_region = X16sV,
-      Country = Country,
-      Age_category = Age_Group,
-      R2 = round(Adonis_R2, 4),
-      R2_Percent = round(R2_Percent, 2),
-      P_value = signif(P_value, 4),
-      P_adj_BH = signif(P_adj_BH, 4),
-      Project_Count = Project_Count,
-      Projects_Included = Projects_Included
-    )
-
-  write_csv(group_caption_table, file.path(paths$output_dir, "Figure3F_matched_subgroup_mapping.csv"))
-
-  y_upper <- max(plot_data$R2_Percent, na.rm = TRUE) * 1.2
-  if (!is.finite(y_upper) || y_upper <= 0) y_upper <- 10
-
-  ggplot(plot_data, aes(x = Group_ID, y = R2_Percent)) +
-    geom_segment(aes(x = Group_ID, xend = Group_ID, y = 0, yend = R2_Percent), color = "gray75", linewidth = 0.65) +
-    geom_point(aes(fill = Significance), shape = 21, size = 3.2, stroke = 0.55, color = "black", alpha = 1) +
-    geom_text(aes(label = Project_Label), vjust = -0.8, size = 2.4) +
-    scale_fill_manual(
-      values = c("p.adj < 0.01" = "#D73027", "p.adj < 0.05" = "#FC8D59", "Not significant" = "#91BFDB"),
-      drop = FALSE
-    ) +
-    scale_y_continuous(limits = c(0, y_upper), labels = number_format(accuracy = 1), expand = expansion(mult = c(0, 0.04))) +
-    labs(
-      x = "Matched subgroups (controlled for disease status, site, sex, sequencing region, country and age category)",
-      y = expression(R^2 ~ "(%)"),
-      fill = "Significance"
-    ) +
-    theme_classic(base_size = GLOBAL_BASE_SIZE) +
-    theme(
-      axis.text.x = element_text(size = 7.5, color = "black"),
-      axis.text.y = element_text(size = GLOBAL_AXIS_SIZE, color = "black"),
-      axis.title.x = element_text(size = 8.5, margin = margin(t = 8)),
-      axis.title.y = element_text(size = GLOBAL_BASE_SIZE),
-      legend.position = c(0.88, 0.78),
-      legend.background = element_rect(fill = alpha("white", 0.85), color = "grey70", linewidth = 0.25),
-      legend.title = element_text(size = 7.5),
-      legend.text = element_text(size = 7),
-      panel.grid.major.y = element_line(color = "gray92", linetype = "dashed"),
-      panel.grid.minor.y = element_line(color = "gray96", linewidth = 0.2, linetype = "dotted"),
-      axis.line = element_blank(),
-      axis.ticks = element_line(color = "grey80", linewidth = 0.35),
-      panel.border = element_rect(color = "black", fill = NA, linewidth = 0.55),
-      plot.margin = margin(4, 4, 4, 4)
-    ) +
-    guides(fill = guide_legend(override.aes = list(size = 3.2)))
-}
-
-
-###############################################################################
-# Build and save combined Figure 3
-###############################################################################
-
-message("Loading shared resources")
-resources <- load_study_resources(paths)
-marker_df <- prepare_marker_results(resources$cc.study, resources$valid_study_df, paths$marker_results)
-
-message("Building panel A")
-pA <- build_panel_a(paths)
-
-message("Building panels B and C")
-panels_bc <- build_panels_bc(paths, resources)
-pB <- panels_bc$B
-pC <- panels_bc$C
-
-message("Building panel D")
-pD <- build_panel_d(marker_df, paths)
-
-message("Building panel E")
-pE <- build_panel_e(marker_df)
-
-message("Building panel F")
-pF <- build_panel_f(paths)
-
-figure3_design <- "
-AABB
-CCDD
-EEDD
-FFFF
-"
-
-figure3 <- pA + pB + pC + pD + pE + pF +
-  plot_layout(design = figure3_design, widths = c(1, 1, 1, 1), heights = c(1.02, 1.0, 0.86, 1.05)) +
-  plot_annotation(tag_levels = "A") &
-  theme(
-    plot.tag = element_text(face = "bold", size = 15),
-    plot.tag.position = c(0, 1)
-  )
-
-print(figure3)
-
-ggsave(
-  filename = file.path(paths$output_dir, "Figure3_combined.pdf"),
-  plot = figure3,
-  width = 8.2,
-  height = 10.8,
-  units = "in"
-)
-
-ggsave(
-  filename = file.path(paths$output_dir, "Figure3_combined.png"),
-  plot = figure3,
-  width = 8.2,
-  height = 10.8,
-  units = "in",
-  dpi = 600
-)
-
-message("Saved Figure 3 to: ", file.path(paths$output_dir, "Figure3_combined.pdf"))
+tests3f <- bind_rows(tests3f) %>% mutate(Q = p.adjust(P, method = "BH"),
+          Star = case_when(Q < .001 ~ "***", Q < .01 ~ "**", Q < .05 ~ "*", TRUE ~ ""))
+write.csv(summary3f, "data/processed/Figure3F_subgroup_summary_261029.csv", row.names = FALSE)
+write.csv(tests3f, "data/processed/Figure3F_Wilcoxon_261029.csv", row.names = FALSE)
+site_order3f <- sort(unique(f3$Site))
+summary3f <- summary3f %>% mutate(Site = factor(Site, levels = site_order3f))
+tests3f <- tests3f %>% left_join(summary3f %>% group_by(Site) %>%
+     summarise(Y = max(100 * Q75) + 8, .groups = "drop"), by = "Site") %>%
+  mutate(Site = factor(Site, levels = site_order3f))
+pF <- ggplot(summary3f, aes(x = Site, y = 100 * Median, color = Effect)) +
+  geom_errorbar(aes(ymin = 100 * Q25, ymax = 100 * Q75),
+                position = position_dodge(width = 0.5), width = 0.15) +
+  geom_point(position = position_dodge(width = 0.5), size = 2.7) +
+  geom_text(aes(y = 100 * Q75 + 3, label = Label),
+            position = position_dodge(width = 0.5), size = 3, show.legend = FALSE) +
+  geom_text(data = tests3f %>% filter(Star != ""),
+            aes(x = Site, y = Y, label = Star), inherit.aes = FALSE, size = 5) +
+  scale_color_manual(values = c("Case-Control" = "#4D9D88", "Project" = "#3976A0")) +
+  labs(x = NULL, y = expression("PERMANOVA " * R^2 * " (%)"), color = NULL) +
+  theme_classic(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1), legend.position = "top")
+print(pF)
+ggsave("figures/Figure3F.pdf", pF, width = 10, height = 6)

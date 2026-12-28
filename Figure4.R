@@ -1,1760 +1,687 @@
-if (!require("pacman")) install.packages("pacman")
-pacman::p_load(
-  tidyverse, microbiome, phyloseq,
-  randomForest, pROC,
-  readr, tibble, purrr, data.table, ggplot2,
-  RobustRankAggreg,
-  scales
-)
+# Figure 4
+# Packages referenced (including embedded helpers): ANCOMBC, Boruta, MMUPHin, RobustRankAggreg, dplyr, e1071, ggplot2, glmnet, pROC, patchwork, phyloseq, purrr, randomForest, scales, tibble, tidyr, tools, vegan, xgboost.
 
-#ps: Meta_Prob_Square/Prob_Square is WeDiCS
-# Meta_Mean_LFC/Mean_LFC is Mean ES
-
-######### marker select of WeDiCS, Mean ES, RRA #########
-##randomforest of all methods
-data_marker <- read_rds("5_methos_10_prelevence_disease_correct_new2")
-cc.study <- read_tsv("case_control_study_1112.txt")
-ps.16s <- read_rds("ps.16s_0105_new7.rds") |>
-  subset_samples(!is.na(Phenotype))
-cc.study2 <- cc.study[cc.study$Sequencing_Type == "16S", ]
-df_indiv <- merge(cc.study2, data_marker, by = "study")
-df_indiv$lfc <- -1 * df_indiv$lfc
-df_unique <- df_indiv %>%
-  arrange(qvalue_BH) %>%
-  distinct(Taxa, study, .keep_all = TRUE)
-prepare_clr <- function(counts, pseudocount = 0.5) {
-  counts <- as.matrix(counts)
-  storage.mode(counts) <- "double"
-  counts <- counts + pseudocount
-  gm <- exp(rowMeans(log(counts)))
-  log(counts / gm)
+options(stringsAsFactors = FALSE)
+Sys.setenv(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+RAW_DIR <- normalizePath("data/raw", mustWork=FALSE)
+PROCESSED_DIR <- "data/processed"
+FIGURE_DIR <- "figures"
+for (d in c(PROCESSED_DIR, FIGURE_DIR, "data/models", "logs"))
+  dir.create(d, recursive=TRUE, showWarnings=FALSE)
+raw_file <- function(name) {
+  p <- file.path(RAW_DIR,name)
+  if(!file.exists(p)) stop("Required original input missing: ",p,call.=FALSE)
+  normalizePath(p,mustWork=TRUE)
 }
-prepare_rel <- function(counts) {
-  counts <- as.matrix(counts)
-  row_sums <- rowSums(counts)
-  counts[row_sums == 0, ] <- 0
-  counts[row_sums > 0, ] <- counts[row_sums > 0, ] / row_sums[row_sums > 0]
-  counts
+write_table <- function(x,path) {
+  dir.create(dirname(path),recursive=TRUE,showWarnings=FALSE)
+  utils::write.csv(as.data.frame(x),path,row.names=FALSE,na="")
 }
-get_ps_data <- function(studies_vec) {
-  data_list <- lapply(studies_vec, function(sid) {
-    idx <- which(cc.study$study == sid)[1]
-    if (is.na(idx)) return(NULL)
-    runs <- microbiome::meta(ps.16s) %>%
-      filter(
-        Body_Site == cc.study$Body_Site[idx],
-        Project_ID == cc.study$Project_ID[idx],
-        Phenotype %in% c(cc.study$Case[idx], cc.study$Control[idx])
-      ) %>%
-      pull(Run)
-    if (length(runs) == 0) return(NULL)
-    ps_sub <- prune_samples(intersect(runs, sample_names(ps.16s)), ps.16s)
-    otu <- t(otu_table(ps_sub))
-    meta <- as.data.frame(sample_data(ps_sub))
-    df <- as.data.frame(otu)
-    df$Run_ID <- rownames(otu)
-    df$Y_label <- ifelse(meta$Case_Or_Control == "case", 1, 0)
-    df$Study_ID <- sid
-    df
-  })
-  data_list <- Filter(Negate(is.null), data_list)
-  if (length(data_list) == 0) return(NULL)
-  combined_df <- dplyr::bind_rows(data_list)
-  combined_df[is.na(combined_df)] <- 0
-  rownames(combined_df) <- combined_df$Run_ID
-  y <- combined_df$Y_label
-  study_id <- combined_df$Study_ID
-  otu <- combined_df %>%
-    dplyr::select(-Run_ID, -Y_label, -Study_ID) %>%
-    as.matrix()
-  meta <- data.frame(Y = y, Study_ID = study_id)
-  rownames(meta) <- rownames(otu)
-  list(otu = otu, meta = meta)
+mean_finite <- function(x) if(any(is.finite(x))) mean(x[is.finite(x)]) else NA_real_
+read_final_ps <- function(path=raw_file("ps.16s_261029.rds"), genus=TRUE) {
+  ps <- readRDS(path)
+  if(!inherits(ps,"phyloseq")) stop("Expected a phyloseq object: ",path)
+  m <- as(phyloseq::sample_data(ps),"data.frame")
+  needed <- c("Project_ID","Body_Site","Phenotype")
+  if(!all(needed %in% names(m))) stop("Missing metadata: ",paste(setdiff(needed,names(m)),collapse=", "))
+  if(phyloseq::nsamples(ps)!=39841L || length(unique(na.omit(m$Project_ID)))!=325L)
+    stop("Wrong final dataset snapshot: expected 39,841 samples and 325 projects. Check the cleaned, deduplicated RDS.")
+  if(!genus) return(ps)
+  x <- as(phyloseq::otu_table(ps),"matrix")
+  if(!phyloseq::taxa_are_rows(ps)) x <- t(x)
+  if(any(!is.finite(x)) || any(x<0) || any(abs(x-round(x))>1e-6))
+    stop("The final input must contain nonnegative integer counts")
+  if(!"Genus" %in% phyloseq::rank_names(ps))
+    stop("Genus taxonomy is required for this workflow")
+  tx <- as(phyloseq::tax_table(ps),"matrix")
+  g <- trimws(as.character(tx[rownames(x),"Genus"]))
+  ok <- !is.na(g)&nzchar(g)&!tolower(g)%in%c("na","unknown","unclassified")
+  if(!all(ok)) message("Excluding ",sum(!ok)," rows without identifiable genus labels")
+  if(all(ok)&&!anyDuplicated(g)&&identical(rownames(x),g)) return(ps)
+  x <- rowsum(x[ok,,drop=FALSE],g[ok],reorder=FALSE)
+  if(!nrow(x)||any(colSums(x)<=0)) stop("Empty genus profiles after genus aggregation")
+  tt <- matrix(rownames(x),ncol=1,dimnames=list(rownames(x),"Genus"))
+  phyloseq::phyloseq(phyloseq::otu_table(x,taxa_are_rows=TRUE),
+    phyloseq::tax_table(tt),phyloseq::sample_data(m[colnames(x),,drop=FALSE]))
 }
-
-get_rra_markers <- function(df_train) {
-  if (nrow(df_train) == 0) return(character(0))
-  df_up <- df_train %>% filter(lfc > 0)
-  df_down <- df_train %>% filter(lfc < 0)
-  glist_up <- split(df_up, df_up$study) %>%
-    lapply(function(x) x$Taxa[order(x$qvalue_BH)])
-  glist_down <- split(df_down, df_down$study) %>%
-    lapply(function(x) x$Taxa[order(x$qvalue_BH)])
-  markers <- character(0)
-  glist_up <- glist_up[lengths(glist_up) > 0]
-  if (length(glist_up) > 0) {
-    rra_up <- aggregateRanks(glist = glist_up)
-    markers <- c(markers, rownames(rra_up)[rra_up$Score < 0.05])
+counts_metadata <- function(ps) {
+  x <- as(phyloseq::otu_table(ps),"matrix")
+  if(!phyloseq::taxa_are_rows(ps)) x <- t(x)
+  m <- as(phyloseq::sample_data(ps),"data.frame")
+  m$sample_id <- rownames(m)
+  stopifnot(!anyDuplicated(m$sample_id),all(m$sample_id%in%colnames(x)),!anyDuplicated(rownames(x)))
+  list(counts=x,meta=m)
+}
+read_project_classification <- function(path=raw_file("nine_combos_project_classification_261029.csv")) {
+  needed <- c("Combo","Disease","Body_Site","Project_ID","control_phenotypes")
+  for(enc in c("UTF-8-BOM","GB18030")) {
+    tab <- tryCatch(suppressWarnings(utils::read.csv(path,check.names=FALSE,
+                       fileEncoding=enc,colClasses="character")),error=function(e) NULL)
+    if(!is.null(tab)&&all(needed%in%names(tab))&&nrow(tab)>0&&all(stats::complete.cases(tab[,needed])))
+      return(tab[,needed,drop=FALSE])
   }
-  glist_down <- glist_down[lengths(glist_down) > 0]
-  if (length(glist_down) > 0) {
-    rra_down <- aggregateRanks(glist = glist_down)
-    markers <- c(markers, rownames(rra_down)[rra_down$Score < 0.05])
+  lines <- readLines(path,encoding="bytes",warn=FALSE)
+  fields <- strsplit(lines,",",fixed=TRUE)
+  if(any(lengths(fields)<12L)) stop("Cannot parse classification CSV; export its five required fields as a clean UTF-8 CSV")
+  txt <- paste(vapply(fields,function(x) paste(x[seq_len(12)],collapse=","),character(1)),collapse="\n")
+  tab <- utils::read.csv(text=txt,check.names=FALSE,colClasses="character")
+  if(!all(needed%in%names(tab))) stop("Missing required classification fields")
+  tab[,needed,drop=FALSE]
+}
+load_case_control_cohorts <- function(ps=read_final_ps()) {
+  obj <- counts_metadata(ps); m <- obj$meta; x <- obj$counts
+  final <- utils::read.csv(raw_file("final_disease_site_counts_261029.csv"),
+             check.names=FALSE,fileEncoding="UTF-8-BOM")
+  needed <- c("Combo","Disease","Body_Site","retained_projects","include_3plus","projects_remaining")
+  if(!all(needed%in%names(final))) stop("Missing fields in final disease-site inventory: ",paste(setdiff(needed,names(final)),collapse=", "))
+  final <- final[as.logical(final$include_3plus)&final$projects_remaining>=3,,drop=FALSE]
+  if(nrow(final)!=6L) stop("Expected exactly six eligible disease-site combinations")
+  retained <- dplyr::bind_rows(lapply(seq_len(nrow(final)),function(i) {
+    z <- final[i,]; data.frame(Combo=z$Combo,Disease=z$Disease,Body_Site=z$Body_Site,
+      Project_ID=trimws(strsplit(as.character(z$retained_projects),";",fixed=TRUE)[[1]]))
+  }))
+  cl <- read_project_classification()
+  projects <- dplyr::inner_join(retained,cl,by=c("Combo","Disease","Body_Site","Project_ID"))
+  stopifnot(nrow(projects)==nrow(retained),!anyDuplicated(projects[c("Combo","Project_ID")]))
+  cases <- list(Asthma="Asthma",COPD="Chronic Obstructive Pulmonary Disease",
+    `COVID-19`="COVID-19",CRS=c("Chronic Rhinosinusitis","Chronic Rhinosinusitis without Nasal Polyps"),
+    Rhinosinusitis=c("Chronic Rhinosinusitis","Chronic Rhinosinusitis without Nasal Polyps"),Tuberculosis="Tuberculosis")
+  samples <- dplyr::bind_rows(lapply(seq_len(nrow(projects)),function(i) {
+    z<-projects[i,]; ca<-cases[[as.character(z$Disease)]]
+    co<-trimws(strsplit(as.character(z$control_phenotypes),";",fixed=TRUE)[[1]])
+    if(!length(ca)||!length(co)||anyNA(co)||any(!nzchar(co))||length(intersect(ca,co)))
+      stop("Ambiguous case/control definitions: ",z$Combo," / ",z$Project_ID)
+    ix <- which(m$Project_ID==z$Project_ID & m$Body_Site==z$Body_Site & m$Phenotype%in%c(ca,co))
+    a <- m[ix,,drop=FALSE]
+    a$Combo <- as.character(z$Combo); a$disease <- if(z$Disease=="CRS") "Rhinosinusitis" else as.character(z$Disease)
+    a$study <- as.character(z$Project_ID); a$group <- ifelse(a$Phenotype%in%ca,"case","control")
+    if(!setequal(unique(a$group),c("case","control"))) stop("No complete case-control group: ",z$Combo," / ",z$Project_ID)
+    a
+  }))
+  samples <- dplyr::distinct(samples,Combo,study,sample_id,.keep_all=TRUE)
+  stopifnot(all(samples$sample_id%in%colnames(x)),!anyDuplicated(samples[c("Combo","study","sample_id")]))
+  plan <- dplyr::summarise(dplyr::group_by(samples,Combo,disease,Body_Site),
+    studies=list(sort(unique(study),method="radix")),n_studies=dplyr::n_distinct(study),n_samples=dplyr::n(),.groups="drop")
+  plan <- dplyr::arrange(plan,disease,Body_Site)
+  stopifnot(nrow(plan)==6L,all(plan$n_studies>=3L))
+  list(counts=x,meta=m,samples=samples,plan=plan,projects=projects)
+}
+ANCOM_STRUCTURAL_ZERO <- identical(Sys.getenv("ANCOM_STRUCTURAL_ZERO","FALSE"),"TRUE")
+MIN_MEAN_RA <- as.numeric(Sys.getenv("ANCOM_MIN_MEAN_RA","0.00001"))
+if(!is.finite(MIN_MEAN_RA)||MIN_MEAN_RA<0) stop("Invalid ANCOM_MIN_MEAN_RA")
+ancom_effects <- function(x,group,min_ra=MIN_MEAN_RA) {
+  x <- round(as.matrix(x)); group <- factor(group,levels=c("control","case"))
+  empty <- tibble::tibble(taxon=character(),effect=numeric(),p_value=numeric(),q_value=numeric())
+  if(ncol(x)!=length(group)||anyNA(group)||length(unique(group))<2L) stop("Invalid case-control comparison")
+  if(any(!is.finite(x))||any(x<0)||any(colSums(x)<=0)) stop("Invalid ANCOM-BC2 input counts")
+  keep <- rowMeans(x>0)>=.10 & rowMeans(sweep(x,2,colSums(x),"/"))>=min_ra
+  x <- x[keep,,drop=FALSE]
+  if(nrow(x)) x<-x[apply(x,1,stats::var)>0,,drop=FALSE]
+  if(nrow(x)<2L) return(empty)
+  md <- data.frame(group=group,row.names=colnames(x))
+  fit <- ANCOMBC::ancombc2(phyloseq::phyloseq(phyloseq::otu_table(x,taxa_are_rows=TRUE),phyloseq::sample_data(md)),
+    tax_level=NULL,assay_name="counts",fix_formula="group",p_adj_method="BH",prv_cut=.10,lib_cut=0,s0_perc=.05,
+    group="group",struc_zero=ANCOM_STRUCTURAL_ZERO,pseudo_sens=TRUE,neg_lb=TRUE,alpha=.05,n_cl=1,
+    global=FALSE,pairwise=FALSE,dunnet=FALSE,trend=FALSE,verbose=FALSE)
+  r <- as.data.frame(fit$res,check.names=FALSE)
+  col <- function(pre) {
+    v <- grep(paste0("^",pre,"_.*groupcase$"),names(r),value=TRUE)
+    if(length(v)!=1L) stop("Unexpected ANCOM-BC2 coefficient: ",pre)
+    v[[1]]
   }
-  unique(markers)
+  tibble::tibble(taxon=as.character(r$taxon),effect=as.numeric(r[[col("lfc")]]),
+    p_value=as.numeric(r[[col("p")]]),q_value=as.numeric(r[[col("q")]]))
 }
-get_lfc_markers <- function(df_train, top_n = 50) {
-  if (nrow(df_train) == 0) return(character(0))
-  df_train %>%
-    group_by(Taxa) %>%
-    summarise(
-      mean_lfc = mean(lfc, na.rm = TRUE),
-      has_pos = any(lfc > 0, na.rm = TRUE),
-      has_neg = any(lfc < 0, na.rm = TRUE),
-      .groups = "drop"
-    ) %>%
-    filter(!(has_pos & has_neg)) %>%
-    arrange(desc(abs(mean_lfc))) %>%
-    slice_head(n = top_n) %>%
-    pull(Taxa)
+clr_profiles <- function(counts,ids,reference=rownames(counts)) {
+  stopifnot(all(ids%in%colnames(counts)),all(reference%in%rownames(counts)),length(reference)>0)
+  z<-log(counts[,ids,drop=FALSE]+.5)
+  t(sweep(z,2,colMeans(z[reference,,drop=FALSE]),"-"))
 }
-
-calc_weights <- function(qvalues, method, p0 = 0.1) {
-  qvalues <- ifelse(is.na(qvalues), 1, qvalues)
-  qvalues <- pmin(pmax(qvalues, .Machine$double.eps), 1)
-  
-  logq <- pmin(-log10(qvalues), 10)
-  
-  switch(
-    method,
-    "Prob_Square" = (1 - qvalues)^2,
-    "LogP" = logq,
-    "Original" = ifelse(qvalues <= p0, 1, pmax(0, logq / (-log10(p0)))),
-    stop("Unknown weighting method: ", method)
-  )
+auc_binary <- function(y,p) {
+  if(length(unique(y))!=2L||any(!is.finite(p))) return(NA_real_)
+  as.numeric(pROC::auc(pROC::roc(as.integer(y),p,levels=c(0,1),direction="<",quiet=TRUE)))
 }
+pstar <- function(p) ifelse(is.na(p),"NA",ifelse(p<.001,"***",ifelse(p<.01,"**",ifelse(p<.05,"*","ns"))))
+suppressPackageStartupMessages({
+  library(phyloseq);library(dplyr);library(tidyr);library(tibble);library(purrr)
+  library(ANCOMBC);library(MMUPHin);library(RobustRankAggreg);library(glmnet)
+  library(xgboost);library(e1071);library(randomForest);library(Boruta);library(pROC)
+  library(ggplot2);library(vegan);library(patchwork)
+})
+METHODS <- c("LASSO","Elastic net","XGBoost","Linear SVM",
+             "Random Forest","Boruta")
 
-get_train_markers <- function(df_train, n_study, weight_method, quantile_prob = 0.95) {
-  if (nrow(df_train) == 0 || n_study < 1) return(character(0))
-  df_proc <- df_train %>%
-    mutate(
-      w_val = calc_weights(qvalue_BH, weight_method),
-      d_val = ifelse(lfc > 0, 1, -1)
-    )
-  real_res <- df_proc %>%
-    group_by(Taxa) %>%
-    summarise(
-      P = sum(w_val[d_val > 0], na.rm = TRUE),
-      Q = sum(w_val[d_val < 0], na.rm = TRUE),
-      .groups = "drop"
-    ) %>%
-    mutate(
-      W_total = P + Q,
-      Score = ifelse(
-        W_total > 0,
-        sqrt((W_total / n_study) * (abs(P - Q) / W_total)),
-        NA_real_
-      )
-    )
-  n_sims <- 1000
-  mat_p <- matrix(runif(n_sims * n_study), nrow = n_sims)
-  mat_logq <- pmin(-log10(mat_p), 10)
-  mat_w <- switch(
-    weight_method,
-    "Prob_Square" = (1 - mat_p)^2,
-    "LogP" = mat_logq,
-    "Original" = ifelse(mat_p <= 0.1, 1, pmax(0, mat_logq / (-log10(0.1)))),
-    stop("Unknown weighting method: ", weight_method)
-  )
-  mat_d <- matrix(sample(c(1, -1), n_sims * n_study, replace = TRUE), nrow = n_sims)
-  p_vec <- rowSums(mat_w * (mat_d == 1))
-  q_vec <- rowSums(mat_w * (mat_d == -1))
-  w_vec <- p_vec + q_vec
-  sim_scores <- sqrt((w_vec / n_study) * (abs(p_vec - q_vec) / w_vec))
-  cutoff <- quantile(sim_scores, quantile_prob, na.rm = TRUE)
-  real_res %>%
-    filter(!is.na(Score), Score > cutoff) %>%
-    pull(Taxa)
-}
-
-run_random_forest_auc <- function(X_train, Y_train, X_test, Y_test, ntree = 300) {
-  if (length(unique(Y_train)) < 2 || length(unique(Y_test)) < 2) return(NA_real_)
-  tryCatch({
-    y_train_f <- factor(Y_train, levels = c(0, 1))
-    
-    rf_model <- randomForest(
-      x = X_train,
-      y = y_train_f,
-      ntree = ntree
-    )
-    preds <- predict(rf_model, X_test, type = "prob")[, "1"]
-    as.numeric(pROC::auc(Y_test, preds, quiet = TRUE))
-  }, error = function(e) {
-    NA_real_
-  })
-}
-
-disease_all <- c("Tuberculosis", "covid", "Asthma", "COPD", "Rhinosinusitis", "RSV")
-feature_strategies <- c(
-  "Meta_Prob_Square",
-  "Meta_RRA",
-  "Meta_Mean_LFC",
-  "All_Taxa"
-)
-ml_method <- "RandomForest"
-benchmark_results <- list()
-set.seed(42)
-
-for (disease_i in disease_all) {
-  message("\n>> [Cross-study validation] Processing disease: ", disease_i)
-  study_num <- NULL
-  if (disease_i == "Tuberculosis") {
-    study_num <- cc.study %>%
-      filter(Case == "Tuberculosis", Sequencing_Type == "16S") %>%
-      pull(study)
-    study_num <- setdiff(study_num, c("cc.study45", "cc.study67", "cc.study11"))
-  } else if (disease_i == "covid") {
-    study_num <- cc.study %>%
-      filter(Case == "COVID-19", Sequencing_Type == "16S") %>%
-      pull(study)
-    study_num <- setdiff(study_num, "cc.study48")
-  } else if (disease_i == "Asthma") {
-    study_num <- cc.study %>%
-      filter(Case == "Asthma", Sequencing_Type == "16S") %>%
-      pull(study)
-    study_num <- setdiff(study_num, c("cc.study45"))
-  } else if (disease_i == "COPD") {
-    study_num <- cc.study %>%
-      filter(Case == "Chronic Obstructive Pulmonary Disease", Sequencing_Type == "16S") %>%
-      pull(study)
-    study_num <- setdiff(study_num, c("cc.study5", "cc.study19"))
-  } else if (disease_i == "Rhinosinusitis") {
-    study_num <- cc.study %>%
-      filter(
-        (Case == "Chronic Rhinosinusitis" |
-           Case == "Chronic Rhinosinusitis without Nasal Polyps") &
-          Sequencing_Type == "16S"
-      ) %>%
-      pull(study)
-  } else if (disease_i == "RSV") {
-    study_num <- cc.study %>%
-      filter(Case == "Respiratory Syncytial Virus Infection", Sequencing_Type == "16S") %>%
-      pull(study)
+fit_ranker <- function(method,x,y) {
+  if(method=="XGBoost") {
+    set.seed(20261208)
+    model <- xgboost::xgb.train(
+      data=xgboost::xgb.DMatrix(data=x,label=y),
+      params=list(objective="binary:logistic",max_depth=2,eta=0.05,
+        subsample=0.8,colsample_bytree=0.8,nthread=1),
+      nrounds=100,verbose=0)
+    imp <- xgboost::xgb.importance(feature_names=colnames(x),model=model)
+    return(as.character(imp$Feature))
   }
-  if (length(study_num) == 0) next
-  df_test_base <- cc.study2 %>% filter(study %in% study_num)
-  for (site in unique(df_test_base$Body_Site)) {
-    df_site <- df_test_base %>% filter(Body_Site == site)
-    site_studies <- unique(df_site$study)
-    if (length(site_studies) < 3) next
-    message("  -> Site: ", site, " (Studies: ", length(site_studies), ")")
-    df_global_stats <- df_unique %>% filter(study %in% site_studies)
-    global_marker_map <- list(
-      Meta_Prob_Square = get_train_markers(
-        df_train = df_global_stats,
-        n_study = length(site_studies),
-        weight_method = "Prob_Square"
-      ),
-      Meta_RRA = get_rra_markers(df_global_stats),
-      Meta_Mean_LFC = get_lfc_markers(df_global_stats, top_n = 50)
-    )
-    for (test_study in site_studies) {
-      train_studies <- setdiff(site_studies, test_study)
-      train_data <- get_ps_data(train_studies)
-      test_data <- get_ps_data(test_study)
-      if (is.null(train_data) || is.null(test_data)) next
-      X_train_clr <- prepare_clr(train_data$otu)
-      X_test_clr <- prepare_clr(test_data$otu)
-      y_train <- train_data$meta$Y
-      y_test <- test_data$meta$Y
-      for (strategy in feature_strategies) {
-        if (strategy == "All_Taxa") {
-          marker_list <- colnames(X_train_clr)[colSums(abs(X_train_clr)) > 0]
-        } else {
-          marker_list <- global_marker_map[[strategy]]
-        }
-        valid_feats <- intersect(
-          marker_list,
-          intersect(colnames(X_train_clr), colnames(X_test_clr))
-        )
-        if (length(valid_feats) < 2) next
-        X_train_sub <- X_train_clr[, valid_feats, drop = FALSE]
-        X_test_sub <- X_test_clr[, valid_feats, drop = FALSE]
-        auc_value <- run_random_forest_auc(
-          X_train = X_train_sub,
-          Y_train = y_train,
-          X_test = X_test_sub,
-          Y_test = y_test
-        )
-        benchmark_results[[length(benchmark_results) + 1]] <- data.frame(
-          Disease = disease_i,
-          Body_Site = site,
-          Feature_Strategy = strategy,
-          ML_Method = ml_method,
-          Test_Study = test_study,
-          N_Markers = length(valid_feats),
-          AUC = auc_value
-        )
-      }
+  if(method=="Random Forest") {
+    set.seed(20261208)
+    model <- randomForest::randomForest(x=x,y=factor(y,levels=c(0,1)),
+      ntree=500,importance=TRUE)
+    imp <- randomForest::importance(model,type=1,scale=FALSE)[,1]
+    return(names(sort(imp,decreasing=TRUE)))
+  }
+  model <- e1071::svm(x=x,y=factor(y,levels=c(0,1)),
+    type="C-classification",kernel="linear",cost=1,
+    scale=TRUE,probability=TRUE)
+  w <- as.numeric(crossprod(model$coefs,model$SV))
+  colnames(x)[order(abs(w),decreasing=TRUE)]
+}
+
+fit_classifier <- function(method,x,y) {
+  if(method=="XGBoost") {
+    set.seed(20261208)
+    model <- xgboost::xgb.train(
+      data=xgboost::xgb.DMatrix(data=x,label=y),
+      params=list(objective="binary:logistic",max_depth=2,eta=0.05,
+        subsample=0.8,colsample_bytree=0.8,nthread=1),
+      nrounds=100,verbose=0)
+    return(function(newx) as.numeric(stats::predict(
+      model,newdata=xgboost::xgb.DMatrix(data=newx))))
+  }
+  if(method %in% c("Random Forest","Boruta")) {
+    set.seed(20261208)
+    model <- randomForest::randomForest(x=x,y=factor(y,levels=c(0,1)),
+      ntree=500)
+    return(function(newx) as.numeric(stats::predict(
+      model,newdata=newx,type="prob")[,"1"]))
+  }
+  model <- e1071::svm(x=x,y=factor(y,levels=c(0,1)),
+    type="C-classification",kernel="linear",cost=1,
+    scale=TRUE,probability=TRUE)
+  function(newx) {
+    p <- stats::predict(model,newdata=newx,probability=TRUE)
+    as.numeric(attr(p,"probabilities")[,"1"])
+  }
+}
+
+choose_feature_count <- function(method,x,y,study) {
+  candidates <- unique(pmin(c(5L,10L,20L,40L,80L,ncol(x)),ncol(x)))
+  candidates <- sort(candidates[candidates>0L])
+  failures <- character()
+  inner <- lapply(unique(study),function(held) {
+    tr <- which(study!=held); te <- which(study==held)
+    if(length(unique(y[tr]))<2L || length(unique(y[te]))<2L) {
+      failures <<- c(failures,paste0(held,": one class in inner train/test"))
+      return(rep(NA_real_,length(candidates)))
     }
-  }
-}
-
-final_res <- bind_rows(benchmark_results) %>%
-  drop_na(AUC)
-summary_stats <- final_res %>%
-  group_by(Disease, Body_Site, Feature_Strategy, ML_Method) %>%
-  summarise(
-    Avg_AUC = mean(AUC, na.rm = TRUE),
-    Avg_Markers = mean(N_Markers, na.rm = TRUE),
-    N_Test_Studies = n_distinct(Test_Study),
-    .groups = "drop"
-  )
-out_dir <- "E:/ccstudy/outputs/AUC"
-dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-
-write.csv(
-  final_res,
-  file.path(out_dir, "figure4B_cross_study_randomforest_auc_detail_0625.csv"),
-  row.names = FALSE
-)
-
-write.csv(
-  summary_stats,
-  file.path(out_dir, "figure4B_cross_study_randomforest_auc_summary_0625.csv"),
-  row.names = FALSE
-)
-
-#########Fig4B################
-custom_colors <- c("white", "#f0f7f2", "#c5e1c9", "#8ec392", "#5a9e66", "#3d7b46")
-draw_figure4b_heatmap <- function(data) {
-  ggplot(data, aes(x = Feature_Strategy, y = Row_Label, fill = AUC)) +
-    geom_tile(color = "grey80", linewidth = 0.3) +
-    geom_text(
-      aes(
-        label = ifelse(is.na(AUC), "", sprintf("%.2f", AUC)),
-        fontface = ifelse(!is.na(AUC) & AUC > 0.7, "bold", "plain")
-      ),
-      size = 3.5
-    ) +
-    scale_fill_gradientn(
-      colors = custom_colors,
-      name = "Avg AUC",
-      limits = c(0.5, 0.85),
-      na.value = "white",
-      oob = scales::squish
-    ) +
-    labs(
-      title = "Figure 4B. RandomForest cross-study AUC",
-      x = NULL,
-      y = NULL
-    ) +
-    theme_minimal() +
-    theme(
-      axis.text.x = element_text(angle = 45, hjust = 1, color = "black"),
-      axis.text.y = element_text(color = "black", face = "italic"),
-      panel.grid = element_blank(),
-      plot.title = element_text(size = 12, face = "bold", hjust = 0.5),
-      legend.position = "right"
-    )
-}
-
-df_plot <- summary_stats %>%
-  filter(ML_Method == "RandomForest") %>%
-  mutate(
-    Disease = ifelse(tolower(Disease) == "covid", "COVID-19", Disease),
-    Row_Label = paste0(Disease, "\n(", Body_Site, ")"),
-    Feature_Strategy = factor(Feature_Strategy, levels = feature_strategies)
-  ) %>%
-  group_by(Row_Label, Feature_Strategy) %>%
-  summarise(
-    AUC = mean(Avg_AUC, na.rm = TRUE),
-    Avg_Markers = mean(Avg_Markers, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-if (nrow(df_plot) > 0) {
-  row_levels <- df_plot %>%
-    distinct(Row_Label) %>%
-    pull(Row_Label)
-  
-  df_plot <- df_plot %>%
-    mutate(Row_Label = factor(Row_Label, levels = rev(row_levels))) %>%
-    tidyr::complete(Row_Label, Feature_Strategy)
-  
-  p_figure4b <- draw_figure4b_heatmap(df_plot)
-  
-  print(p_figure4b)
-  
-  ggsave(
-    filename = file.path(out_dir, "figure4B_randomforest_auc_heatmap.pdf"),
-    plot = p_figure4b,
-    width = max(7, length(feature_strategies) * 1.4),
-    height = max(4, length(row_levels) * 0.45 + 2),
-    units = "in"
-  )
-  
-  ggsave(
-    filename = file.path(out_dir, "figure4B_randomforest_auc_heatmap.png"),
-    plot = p_figure4b,
-    width = max(7, length(feature_strategies) * 1.4),
-    height = max(4, length(row_levels) * 0.45 + 2),
-    units = "in",
-    dpi = 300
-  )
-} else {
-  warning("No valid RandomForest AUC results were available for Figure 4B.")
-}
-
-
-######Fig4A###########
-####marker compare of WeDiCS, RRA and Mean ES
-data <- read.table("marker_compare.csv",header=T,sep = ",",stringsAsFactors = FALSE,check.names = F)
-data$ID <- paste0(data$Disease,"_",data$Body_Site)
-library(ggplot2)
-data$method <- factor(data$method,levels = c("Prob_Square","RRA","Mean_LFC"))
-data$group2 <- factor(data$group2,levels = c("complete","part","other"))
-data$ID <- factor(data$ID,levels = c("AS_Sputum","TB_Sputum","COPD_Bronchus","CRS_Nasal","COVID-19_Throat","RSV_Nasopharynx"))
-data_mean <- data %>%
-  group_by(method, group2) %>%
-  summarise(ratio_mean = mean(Ratio, na.rm = TRUE), .groups = "drop")
-data_mean$method <- factor(data_mean$method,levels = c("Prob_Square","RRA","Mean_LFC"))
-data_mean$group2 <- factor(data_mean$group2,levels = c("complete","part","other"))
-
-ggplot(data_mean, aes(x = method, y = ratio_mean, fill = group2)) +
-  geom_bar(stat = "identity", width = 0.55, color = "white", linewidth = 0.5) + 
-  geom_text(aes(label = round(ratio_mean, 2)), 
-            position = position_stack(vjust = 0.5), 
-            color = "white", size = 4, fontface = "bold") +
-  scale_fill_manual(name = "Category", 
-                    values = c("complete" = "#16a085", "part" = "#7f8c8d", "other"="#f39c12")) +
-  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) + 
-  ylab("Proportion") +
-  xlab("") +
-  theme_bw(base_size = 14) + 
-  theme(
-    panel.border = element_rect(color = "black", linewidth = 1), 
-    panel.grid.major.x = element_blank(),
-    panel.grid.minor = element_blank(),
-    aspect.ratio = 1, 
-    axis.text = element_text(color = "black"),
-    legend.position = "right"
-  )
-
-######################
-### Calculate batch effects before and after correction(MMUPHin) using Bray-Curtis distance
-library(phyloseq)
-library(dplyr)
-library(vegan)
-library(MMUPHin)
-library(ggplot2)
-library(stringr)
-library(tibble)
-library(tidyr)     
-library(patchwork) 
-
-apply_mmuphin_rel <- function(rel_mat_taxa_by_samples, meta_df) {
-  batch_col <- "Project_ID"
-  if (length(unique(meta_df[[batch_col]])) < 2) {
-    return(rel_mat_taxa_by_samples)
-  }
-  tryCatch({
-    control_params <- list(verbose = FALSE, maxit = 100, zero_inflation = FALSE)
-    fit <- adjust_batch(
-      feature_abd = rel_mat_taxa_by_samples,
-      batch = batch_col,
-      covariates = "Case_Or_Control",
-      data = meta_df,
-      control = control_params
-    )
-    return(fit$feature_abd_adj)   
-  }, error = function(e) {
-    message("MMUPHin failed: ", e$message)
-    return(rel_mat_taxa_by_samples)
+    tryCatch({
+      inner_x <- x[tr,,drop=FALSE]
+      inner_keep <- apply(inner_x,2,stats::sd)>0 & colSums(!is.finite(inner_x))==0
+      if(sum(inner_keep)<2L) stop("Insufficient variable inner-training features")
+      ranked <- fit_ranker(method,inner_x[,inner_keep,drop=FALSE],y[tr])
+      vapply(candidates,function(k) {
+        tryCatch({
+          features <- head(ranked,k)
+          if(!length(features)) stop("No ranked features")
+          predict_prob <- fit_classifier(method,
+            x[tr,features,drop=FALSE],y[tr])
+          prob <- predict_prob(x[te,features,drop=FALSE])
+          as.numeric(pROC::auc(pROC::roc(y[te],prob,
+            direction="<",quiet=TRUE)))
+        },error=function(e) {
+          failures <<- c(failures,paste0(held," (k=",k,"): ",
+                                         conditionMessage(e)))
+          NA_real_
+        })
+      },numeric(1))
+    },error=function(e) {
+      failures <<- c(failures,paste0(held," (ranking): ",
+                                     conditionMessage(e)))
+      rep(NA_real_,length(candidates))
+    })
   })
-}
-
-get_pcoa_elements <- function(dist_obj, meta_df) {
-  pcoa_res <- cmdscale(dist_obj, k = 2, eig = TRUE)
-  eig_pct  <- pcoa_res$eig / sum(pcoa_res$eig[pcoa_res$eig > 0]) * 100
-  
-  df_pcoa <- data.frame(
-    SampleID = rownames(pcoa_res$points),
-    PC1 = pcoa_res$points[, 1],
-    PC2 = pcoa_res$points[, 2]
-  ) %>% left_join(meta_df %>% rownames_to_column("SampleID"), by = "SampleID")
-  centroids <- df_pcoa %>%
-    group_by(Project_ID, Case_Or_Control) %>%
-    summarise(mean_PC1 = mean(PC1), mean_PC2 = mean(PC2), .groups = "drop")
-  arrows <- centroids %>%
-    pivot_wider(names_from = Case_Or_Control, values_from = c(mean_PC1, mean_PC2)) %>%
-    filter(!is.na(mean_PC1_control) & !is.na(mean_PC1_case))
-  
-  return(list(df = df_pcoa, centroids = centroids, arrows = arrows, eig = eig_pct))
-}
-
-run_one_group <- function(ps, study_df, body_site, disease, nperm = 999, outdir = "PCoA_MMUPHin") {
-  sub_study <- study_df %>% filter(Body_Site == body_site, Disease == disease)
-  if (nrow(sub_study) == 0) return(NULL)
-  run_list <- list()
-  for (sid in seq_len(nrow(sub_study))) {
-    runs <- microbiome::meta(ps) %>%
-      filter(
-        Body_Site == sub_study$Body_Site[sid],
-        Project_ID == sub_study$Project_ID[sid],
-        Phenotype %in% c(sub_study$Case[sid], sub_study$Control[sid])
-      ) %>% pull(Run)
-    if (length(runs) > 0) run_list[[sid]] <- runs
+  cv <- do.call(rbind,inner)
+  mean_auc <- apply(cv,2,function(z)
+    if(any(!is.finite(z))) NA_real_ else mean(z))
+  if(all(!is.finite(mean_auc))) {
+    detail <- if(length(failures)) paste(unique(failures),collapse=" | ")
+              else "No finite AUC in all inner study folds"
+    stop("Inner study validation failed: ",detail)
   }
-  all_runs <- unique(unlist(run_list))
-  if (length(all_runs) < 10) return(NULL)
-  ps_sub <- prune_samples(sample_names(ps) %in% all_runs, ps)
-  ps_sub <- prune_taxa(taxa_sums(ps_sub) > 0, ps_sub)
-  if (nsamples(ps_sub) < 10) return(NULL)
-  meta <- data.frame(sample_data(ps_sub), stringsAsFactors = FALSE)
-  meta$Case_Or_Control <- factor(meta$Case_Or_Control, levels = c("control", "case"))
-  meta$Project_ID <- factor(meta$Project_ID)
-  if (length(unique(meta$Case_Or_Control)) < 2) return(NULL)
-  otu_mat <- as(otu_table(ps_sub), "matrix")
-  if (taxa_are_rows(ps_sub)) otu_mat <- t(otu_mat)
-  otu_mat <- otu_mat[, colSums(otu_mat) > 0, drop = FALSE]
-  rel_mat <- sweep(otu_mat, 1, rowSums(otu_mat), "/")
-  shape_pool <- c(16, 17, 15, 3, 7, 8, 1, 2, 4, 5, 6, 9, 10, 11, 12, 13, 14, 18, 19, 20)
-  dist_before <- vegdist(rel_mat, method = "bray")
-  
-  res_before <- NULL
-  tryCatch({
-    if (length(unique(meta$Project_ID)) > 1) {
-      fit_bef <- adonis2(dist_before ~ Project_ID + Case_Or_Control, data = meta, permutations = nperm, by = "margin")
-    } else {
-      fit_bef <- adonis2(dist_before ~ Case_Or_Control, data = meta, permutations = nperm, by = "margin")
+  candidates[which.max(replace(mean_auc,!is.finite(mean_auc),-Inf))]
+}
+
+fit_one <- function(method,x,y,study) {
+  if(method %in% c("LASSO","Elastic net")) {
+    alpha <- if(method=="LASSO") 1 else 0.5
+    nfolds <- min(5L,as.integer(min(table(y))))
+    if(nfolds<3L) stop("Too few samples per class for inner CV")
+    set.seed(20261208)
+    fit <- glmnet::cv.glmnet(x,y,family="binomial",alpha=alpha,
+                             nfolds=nfolds,standardize=TRUE)
+    beta <- as.matrix(stats::coef(fit,s="lambda.1se"))
+    selected <- setdiff(rownames(beta)[beta[,1]!=0],"(Intercept)")
+    predict_prob <- function(newx) as.numeric(stats::predict(
+      fit,newx=newx,s="lambda.1se",type="response"))
+    return(list(markers=selected,predict_prob=predict_prob))
+  }
+  if(method=="XGBoost") {
+    k <- choose_feature_count(method,x,y,study)
+    selected <- head(fit_ranker(method,x,y),k)
+    if(!length(selected)) return(list(markers=character(),predict_prob=NULL))
+    classifier <- fit_classifier(method,x[,selected,drop=FALSE],y)
+    predict_prob <- function(newx) classifier(newx[,selected,drop=FALSE])
+    return(list(markers=selected,predict_prob=predict_prob))
+  }
+  if(method=="Linear SVM") {
+    k <- choose_feature_count(method,x,y,study)
+    selected <- head(fit_ranker(method,x,y),k)
+    classifier <- fit_classifier(method,x[,selected,drop=FALSE],y)
+    predict_prob <- function(newx) classifier(newx[,selected,drop=FALSE])
+    return(list(markers=selected,predict_prob=predict_prob))
+  }
+  if(method=="Random Forest") {
+    k <- choose_feature_count(method,x,y,study)
+    selected <- head(fit_ranker(method,x,y),k)
+    classifier <- fit_classifier(method,x[,selected,drop=FALSE],y)
+    predict_prob <- function(newx) classifier(newx[,selected,drop=FALSE])
+    return(list(markers=selected,predict_prob=predict_prob))
+  }
+  if(method=="Boruta") {
+    set.seed(20261208)
+    boruta_x <- as.data.frame(x)
+    colnames(boruta_x) <- colnames(x)
+    boruta_fit <- tryCatch(
+      Boruta::Boruta(x=boruta_x,
+        y=factor(y,levels=c(0,1)),doTrace=0,maxRuns=100),
+      error=function(e) stop("Boruta fitting failed: ",
+                             conditionMessage(e),call.=FALSE))
+    selected <- tryCatch(
+      Boruta::getSelectedAttributes(boruta_fit,withTentative=FALSE),
+      error=function(e) stop("Boruta feature extraction failed: ",
+                             conditionMessage(e),call.=FALSE))
+    if(!length(selected)) return(list(markers=character(),predict_prob=NULL))
+    classifier <- fit_classifier(method,x[,selected,drop=FALSE],y)
+    predict_prob <- function(newx) classifier(newx[,selected,drop=FALSE])
+    return(list(markers=selected,predict_prob=predict_prob))
+  }
+  stop("Unknown method: ",method)
+}
+
+score <- function(y,prob) {
+  if(length(unique(y))<2L || any(!is.finite(prob)))
+    return(c(AUC=NA_real_,ACC=NA_real_,BACC=NA_real_))
+  pred <- as.integer(prob>=0.5)
+  c(AUC=as.numeric(pROC::auc(pROC::roc(y,prob,direction="<",quiet=TRUE))),
+    ACC=mean(pred==y),
+    BACC=mean(c(mean(pred[y==0]==0),mean(pred[y==1]==1))))
+}
+wd_scores <- function(da,studies) {
+  da |>
+    dplyr::mutate(weight=ifelse(is.finite(effect)&effect!=0&is.finite(q_value),
+                    (1-pmin(pmax(q_value,0),1))^2,0)) |>
+    dplyr::group_by(taxon) |>
+    dplyr::summarise(N=length(studies),
+      P=sum(weight[is.finite(effect)&effect>0]),Q=sum(weight[is.finite(effect)&effect<0]),.groups="drop") |>
+    dplyr::mutate(W=P+Q,Freq=W/N,Consistency=ifelse(W>0,abs(P-Q)/W,0),Score=sqrt(Freq*Consistency)) |>
+    dplyr::arrange(taxon)
+}
+study_effects <- function(sm,counts) {
+  dplyr::bind_rows(lapply(split(sm,sm$study),function(z) {
+    a <- ancom_effects(counts[,z$sample_id,drop=FALSE],z$group)
+    if(nrow(a)) a$study <- unique(z$study) else a$study <- character()
+    a
+  }))
+}
+atomic_rds <- function(x,path) {
+  dir.create(dirname(path),recursive=TRUE,showWarnings=FALSE)
+  tmp <- paste0(path,".tmp")
+  saveRDS(x,tmp)
+  if(!file.rename(tmp,path)) { if(!file.copy(tmp,path,overwrite=TRUE)) stop("Cannot save ",path); unlink(tmp) }
+}
+permutation_one <- function(b,sm_split,counts,taxa,studies,combo_i,full) {
+  last <- ""
+  for(attempt in 1:4) {
+    seed <- if(full) 20261106L+combo_i*100000L+b+attempt*10000000L else
+      100000L+(b-1L)*10000L+(attempt-1L)
+    set.seed(seed)
+    a <- tryCatch({
+      effects <- dplyr::bind_rows(lapply(sm_split,function(z) {
+        z$group <- sample(z$group)
+        da <- ancom_effects(counts[,z$sample_id,drop=FALSE],z$group)
+        da$study <- rep(unique(z$study),nrow(da)); da
+      }))
+      wd_scores(effects,studies)
+    },error=function(e)e)
+    if(!inherits(a,"error")) {
+      v <- setNames(rep(NA_real_,length(taxa)),taxa)
+      hit <- intersect(taxa,a$taxon); v[hit] <- a$Score[match(hit,a$taxon)]
+      return(v[taxa])
     }
-    res_before <- as.data.frame(fit_bef) %>% rownames_to_column("term") %>% mutate(Analysis = "Before_MMUPHin", Body_Site = body_site, Disease = disease)
-  }, error = function(e) {})
-  
-  pcoa_bef <- get_pcoa_elements(dist_before, meta)
-  p_before <- ggplot(pcoa_bef$df, aes(x = PC1, y = PC2)) +
-    geom_point(aes(color = Case_Or_Control, shape = Project_ID), size = 2, alpha = 0.4) + # 散点
-    geom_segment(data = pcoa_bef$arrows, aes(x = mean_PC1_control, y = mean_PC2_control, xend = mean_PC1_case, yend = mean_PC2_case, group = Project_ID), arrow = arrow(length = unit(0.2, "cm"), type = "closed"), color = "black", size = 0.8) + # 箭头
-    geom_point(data = pcoa_bef$centroids, aes(x = mean_PC1, y = mean_PC2, color = Case_Or_Control, shape = Project_ID), size = 4) + # 质心
-    scale_shape_manual(values = shape_pool) + theme_bw() +
-    labs(title = "Before MMUPHin", x = sprintf("PC1 (%.1f%%)", pcoa_bef$eig[1]), y = sprintf("PC2 (%.1f%%)", pcoa_bef$eig[2]))
-  
- 
-  ## MMUPHin correct
-  rel_mat_t <- t(rel_mat) 
-  rel_adj_t <- apply_mmuphin_rel(rel_mat_t, meta)
-  rel_adj_t[rel_adj_t < 0] <- 0 
-  rel_adj <- t(rel_adj_t)
-  keep_samples <- rowSums(rel_adj) > 0
-  rel_adj <- rel_adj[keep_samples, , drop = FALSE]
-  meta_adj <- meta[rownames(rel_adj), , drop = FALSE]
-  rel_adj <- sweep(rel_adj, 1, rowSums(rel_adj), "/")
-  dist_after <- vegdist(rel_adj, method = "bray")
-  res_after <- NULL
-  tryCatch({
-    if (length(unique(meta_adj$Project_ID)) > 1) {
-      fit_aft <- adonis2(dist_after ~ Project_ID + Case_Or_Control, data = meta_adj, permutations = nperm, by = "margin")
-    } else {
-      fit_aft <- adonis2(dist_after ~ Case_Or_Control, data = meta_adj, permutations = nperm, by = "margin")
-    }
-    res_after <- as.data.frame(fit_aft) %>% rownames_to_column("term") %>% mutate(Analysis = "After_MMUPHin", Body_Site = body_site, Disease = disease)
-  }, error = function(e) {})
-  
-  pcoa_aft <- get_pcoa_elements(dist_after, meta_adj)
-  
-  p_after <- ggplot(pcoa_aft$df, aes(x = PC1, y = PC2)) +
-    geom_point(aes(color = Case_Or_Control, shape = Project_ID), size = 2, alpha = 0.4) + 
-    geom_segment(data = pcoa_aft$arrows, aes(x = mean_PC1_control, y = mean_PC2_control, xend = mean_PC1_case, yend = mean_PC2_case, group = Project_ID), arrow = arrow(length = unit(0.2, "cm"), type = "closed"), color = "black", size = 0.8) +
-    geom_point(data = pcoa_aft$centroids, aes(x = mean_PC1, y = mean_PC2, color = Case_Or_Control, shape = Project_ID), size = 4) +
-    scale_shape_manual(values = shape_pool) + theme_bw() +
-    labs(title = "After MMUPHin", x = sprintf("PC1 (%.1f%%)", pcoa_aft$eig[1]), y = sprintf("PC2 (%.1f%%)", pcoa_aft$eig[2]))
-  
-  dir.create(outdir, showWarnings = FALSE, recursive = TRUE)
-  safe_name <- paste(body_site, disease, sep = "_") %>% str_replace_all("[^A-Za-z0-9_\\-]", "_")
-  
-  combined_plot <- p_before + p_after + 
-    plot_layout(guides = 'collect') + 
-    plot_annotation(title = paste0("PCoA: ", body_site, " | ", disease), theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 16)))
-  
-  ggsave(filename = file.path(outdir, paste0(safe_name, "_PCoA.pdf")), plot = combined_plot, width = 12, height = 5.5)
-  ggsave(filename = file.path(outdir, paste0(safe_name, "_PCoA.png")), plot = combined_plot, width = 12, height = 5.5, dpi = 300)
-  
-  return(list(
-    stats = bind_rows(res_before, res_after),
-    pcoa_before_data = pcoa_bef,
-    pcoa_after_data = pcoa_aft
-  ))
+    last <- conditionMessage(a)
+  }
+  stop("Permutation ",b," failed after four attempts: ",last)
 }
-
-groups <- cc.study_use %>% distinct(Body_Site, Disease) %>% filter(!is.na(Body_Site), !is.na(Disease))
-result_list <- vector("list", nrow(groups))
-for (i in seq_len(nrow(groups))) {
-  current_site <- groups$Body_Site[i]
-  current_disease <- groups$Disease[i]
-  message(sprintf("\n--- [%d/%d] Running: %s | %s ---", i, nrow(groups), current_site, current_disease))
-  result_list[[i]] <- run_one_group(ps.16s, cc.study_use, current_site, current_disease, 999, "PCoA_MMUPHin_Results")
+select_wedics <- function(sm,counts,da,combo_i,full,cache_file,signature,n_perm=1000L,workers=1L) {
+  studies <- sort(unique(sm$study),method="radix")
+  stopifnot(setequal(studies,unique(da$study)),n_perm>=1L,workers>=1L)
+  observed <- wd_scores(da,studies)
+  taxa <- observed$taxon
+  if(!length(taxa)) stop("No ANCOM-BC2 taxa for WeDiCS")
+  null <- matrix(NA_real_,nrow=length(taxa),ncol=0L,dimnames=list(taxa,NULL))
+  if(file.exists(cache_file)) {
+    old <- readRDS(cache_file)
+    if(!identical(old$signature,signature)||!identical(old$taxa,taxa)||!identical(old$n_perm,n_perm))
+      stop("Incompatible permutation checkpoint: ",cache_file,". Remove it or choose a new FIG4_WORK_DIR.")
+    null <- old$null
+    stopifnot(identical(rownames(null),taxa),ncol(null)<=n_perm)
+  }
+  sm_split <- split(sm,sm$study)
+  batch_size <- max(1L,workers)
+  while(ncol(null)<n_perm) {
+    ids <- seq.int(ncol(null)+1L,min(n_perm,ncol(null)+batch_size))
+    run <- function(b) permutation_one(b,sm_split,counts,taxa,studies,combo_i,full)
+    vals <- if(.Platform$OS.type=="unix"&&workers>1L)
+      parallel::mclapply(ids,run,mc.cores=min(workers,length(ids)),mc.preschedule=FALSE,mc.set.seed=FALSE) else lapply(ids,run)
+    if(any(vapply(vals,inherits,logical(1),"try-error"))) stop("At least one permutation worker failed; inspect the last output")
+    block <- do.call(cbind,vals); stopifnot(identical(rownames(block),taxa))
+    null <- cbind(null,block)
+    atomic_rds(list(signature=signature,taxa=taxa,n_perm=n_perm,null=null),cache_file)
+    if(ncol(null)%%max(25L,batch_size)==0L||ncol(null)==n_perm)
+      message(basename(cache_file),": ",ncol(null),"/",n_perm," permutations")
+  }
+  cutoff <- apply(null,1,function(v) {
+    v<-v[is.finite(v)]; if(!length(v)) NA_real_ else as.numeric(quantile(v,.90,names=FALSE))
+  })
+  observed |>
+    dplyr::mutate(null_q90=cutoff[match(taxon,taxa)],n_perm_valid=rowSums(is.finite(null))[match(taxon,taxa)],
+      n_perm_requested=n_perm,selected=is.finite(Score)&is.finite(null_q90)&Score>null_q90)
 }
-result_list <- result_list[!sapply(result_list, is.null)]
-
-if (length(result_list) > 0) {
-  all_permanova_res <- bind_rows(lapply(result_list, function(x) x$stats))
-  
-  main_effect_res <- all_permanova_res %>%
-    filter(term %in% c("Case_Or_Control", "Project_ID")) %>%
-    group_by(Analysis, term) %>%
-    mutate(FDR = p.adjust(`Pr(>F)`, method = "BH")) %>%
-    ungroup()
-  case_only_res <- main_effect_res %>% filter(term == "Case_Or_Control") %>% arrange(Analysis, `Pr(>F)`)
-  write.csv(main_effect_res, "main_effect_permanova_results_BC.csv", row.names = FALSE)
-  print(head(case_only_res))
+mean_es_markers <- function(da) da |>
+  dplyr::filter(is.finite(effect)) |>
+  dplyr::group_by(taxon) |>
+  dplyr::summarise(pos=any(effect>0),neg=any(effect<0),score=mean(effect),.groups="drop") |>
+  dplyr::filter(!(pos&neg),score!=0) |>
+  dplyr::arrange(dplyr::desc(abs(score)),taxon) |> dplyr::pull(taxon) |> head(50)
+rra_markers <- function(da,studies) {
+  tab <- lapply(c(1,-1),function(sgn) {
+    ranked <- lapply(studies,function(s) da |>
+      dplyr::filter(study==s,is.finite(effect),sign(effect)==sgn,is.finite(q_value)) |>
+      dplyr::arrange(q_value,taxon) |> dplyr::pull(taxon))
+    ranked <- ranked[lengths(ranked)>0L]
+    if(length(ranked)<2L) return(tibble::tibble(taxon=character(),rra_p=numeric()))
+    a <- RobustRankAggreg::aggregateRanks(glist=ranked)
+    tibble::tibble(taxon=as.character(a$Name),rra_p=as.numeric(a$Score))
+  }) |> dplyr::bind_rows()
+  tab |> dplyr::filter(is.finite(rra_p),rra_p<.10) |> dplyr::distinct(taxon) |> dplyr::pull(taxon)
 }
-
-
-######Fig4C###########
-df_res <- read.csv("main_effect_permanova_results_BC.csv", stringsAsFactors = FALSE) %>%
-  filter(term == "Project_ID") %>%
-  mutate(Combo = paste0(Disease, " - ", Body_Site))
-
-plot_data_long <- df_res %>%
-  mutate(Analysis = factor(Analysis, 
-                           levels = c("Before_MMUPHin", "After_MMUPHin"),
-                           labels = c("Before Correction", "MMUPHin Corrected")))
-
-plot_data_wide <- plot_data_long %>%
-  select(Combo, Analysis, R2) %>%
-  pivot_wider(names_from = Analysis, values_from = R2) %>%
-  arrange(`Before Correction`) %>%
-  mutate(Combo = factor(Combo, levels = Combo))
-
-plot_data_long$Combo <- factor(plot_data_long$Combo, levels = levels(plot_data_wide$Combo))
-
-ggplot() +
-  geom_vline(xintercept = 0.1681142, linetype = "dashed", color = "#E15759", size = 0.35)+
-  geom_vline(xintercept = 0.01540852, linetype = "dashed", color = "#4E79A7", size = 0.35)+
-  geom_segment(data = plot_data_wide, 
-               aes(x = `Before Correction`, xend = `MMUPHin Corrected`, 
-                   y = Combo, yend = Combo), 
-               color = "grey60", size = 1.2) +
-  geom_point(data = plot_data_long, 
-             aes(x = R2, y = Combo, color = Analysis, shape = Analysis), 
-             size = 5, alpha = 1) +
-  scale_color_manual(values = c("Before Correction" = "#E15759", 
-                                "MMUPHin Corrected" = "#4E79A7")) +
-  
-  scale_shape_manual(values = c("Before Correction" = 16, 
-                                "MMUPHin Corrected" = 17)) +
-  
-  scale_x_continuous(limits = c(0, NA), breaks = scales::pretty_breaks(n = 3)) +
-  
-  theme_bw(base_size = 14) +
-  labs(
-    x = bquote("Adonis " * R^2), 
-    y = "", 
-    color = "", shape = "" 
-  ) +
-  theme(
-    panel.grid.major.y = element_blank(), 
-    panel.grid.major.x = element_blank(),
-    panel.grid.minor = element_blank(),
-    plot.margin = margin(t = 20, r = 20, b = 20, l = 20)
-  )
-
-
-
-
-################################
-## Differential taxa obtained after MMUPHin batch correction and validation of the taxa
-library(readr)
-library(phyloseq)
-library(dplyr)
-library(vegan)
-library(MMUPHin)
-library(ggplot2)
-library(stringr)
-library(tibble)
-library(tidyr)
-library(patchwork)
-library(randomForest)
-library(pROC)
-library(ANCOMBC)
-library(microbiome)
-data <- read_rds("5_methos_10_prelevence_disease_correct_new2")
-cc.study <- read_tsv("case_control_study_1112.txt")
-df <- merge(cc.study, data, by = "study")
-df$lfc <- -1 * df$lfc
-ps.16s <- read_rds("ps.16s_0105_new7.rds") %>%
-  subset_samples(!is.na(Phenotype))
-score_line <- read.csv(
-  "num_permutation_score_0128.csv",
-  header = TRUE
-)
-df_unique <- df %>%
-  group_by(Taxa, study) %>%
-  filter(qvalue_BH == min(qvalue_BH, na.rm = TRUE)) %>%
-  ungroup()
-study_use <- c(
-  "cc.study110", "cc.study111", "cc.study112",
-  "cc.study95", "cc.study96", "cc.study97", "cc.study98",
-  "cc.study17", "cc.study18", "cc.study20",
-  "cc.study113", "cc.study114", "cc.study115",
-  "cc.study28", "cc.study29", "cc.study33",
-  "cc.study27", "cc.study34",
-  "cc.study62", "cc.study63",
-  "cc.study42"
-)
-cc.study_use <- cc.study[cc.study$study %in% study_use, ]
-cc.study_use <- cc.study_use %>%
-  mutate(
-    Disease = case_when(
-      Case == "Tuberculosis" ~ "TB",
-      Case == "COVID-19" ~ "COVID-19",
-      Case == "Asthma" ~ "AS",
-      Case == "Chronic Obstructive Pulmonary Disease" ~ "COPD",
-      Case == "Respiratory Syncytial Virus Infection" ~ "RSV",
-      TRUE ~ "CRS"
-    )
-  )
-apply_mmuphin_rel <- function(rel_mat_taxa_by_samples, meta_df) {
-  batch_col <- "Project_ID"
-  if (length(unique(meta_df[[batch_col]])) < 2) {
-    return(rel_mat_taxa_by_samples)
+vote_markers <- function(da,studies) da |>
+  dplyr::filter(study%in%studies,is.finite(effect)) |>
+  dplyr::group_by(taxon) |>
+  dplyr::summarise(pos=sum(effect>0),neg=sum(effect<0),.groups="drop") |>
+  dplyr::filter(pmax(pos,neg)>=ceiling(length(studies)/2),pos!=neg) |>
+  dplyr::pull(taxon)
+mmuphin_correct <- function(sm,counts) {
+  x <- counts[,sm$sample_id,drop=FALSE]; depth <- colSums(x)
+  if(any(depth<=0)||any(!is.finite(depth))) stop("Invalid library size for MMUPHin")
+  rel <- sweep(x,2,depth,"/"); rel <- rel[rowSums(rel)>0,,drop=FALSE]
+  md <- data.frame(study=factor(sm$study),group=factor(sm$group,levels=c("control","case")),row.names=sm$sample_id)
+  fit <- MMUPHin::adjust_batch(feature_abd=rel,batch="study",covariates="group",data=md,
+             control=list(verbose=FALSE,maxit=100,zero_inflation=FALSE))
+  adj <- as.matrix(fit$feature_abd_adj)[rownames(rel),sm$sample_id,drop=FALSE]
+  if(any(!is.finite(adj))||any(colSums(adj)<=0)) stop("Invalid MMUPHin adjusted profile")
+  adj <- pmax(adj,0); adj <- sweep(adj,2,colSums(adj),"/")
+  list(before=rel,after=adj,md=md)
+}
+batch_r2 <- function(x,md) {
+  set.seed(20261116)
+  a <- vegan::adonis2(vegan::vegdist(t(x),method="bray")~group+study,data=md,by="margin",permutations=999)
+  c(R2=as.numeric(a["study","R2"]),p_value=as.numeric(a["study","Pr(>F)"]))
+}
+mmuphin_markers <- function(sm,counts,corrected=NULL) {
+  if(is.null(corrected)) corrected <- mmuphin_correct(sm,counts)
+  da <- ancom_effects(round(corrected$after*1e6),sm$group)
+  dplyr::filter(da,is.finite(q_value),q_value<.05,is.finite(effect),effect!=0)
+}
+common_rf <- function(train,test,markers,method,counts) {
+  train_taxa <- rownames(counts)[rowSums(counts[,train$sample_id,drop=FALSE]>0)>0]
+  test_taxa <- rownames(counts)[rowSums(counts[,test$sample_id,drop=FALSE]>0)>0]
+  markers <- Reduce(intersect,list(unique(as.character(markers)),train_taxa,test_taxa))
+  result <- tibble::tibble(method=method,n_markers=length(markers),markers=paste(markers,collapse=";"),
+    AUC=NA_real_,ACC=NA_real_,BACC=NA_real_,reason=NA_character_)
+  if(!length(markers)) { result$reason<-"No markers selected"; return(result) }
+  if(length(unique(train$group))<2L||length(unique(test$group))<2L) {
+    result$reason<-"Single-class training or test set"; return(result)
   }
   tryCatch({
-    control_params <- list(
-      verbose = FALSE,
-      maxit = 100,
-      zero_inflation = FALSE
-    )
-    fit <- adjust_batch(
-      feature_abd = rel_mat_taxa_by_samples,
-      batch = batch_col,
-      covariates = "Case_Or_Control",
-      data = meta_df,
-      control = control_params
-    )
-    return(fit$feature_abd_adj)
-    
-  }, error = function(e) {
-    message("MMUPHin failed: ", e$message)
-    return(rel_mat_taxa_by_samples)
-  })
+    ref <- if(method=="All taxa") train_taxa else rownames(counts)
+    xtr <- clr_profiles(counts,train$sample_id,ref)[,markers,drop=FALSE]
+    xte <- clr_profiles(counts,test$sample_id,ref)[,markers,drop=FALSE]
+    set.seed(if(method%in%METHODS) 20261208 else 20261106)
+    fit <- randomForest::randomForest(x=xtr,y=factor(train$group,levels=c("control","case")),ntree=500)
+    p <- as.numeric(predict(fit,xte,type="prob")[,"case"])
+    y <- as.integer(test$group=="case"); pred<-as.integer(p>=.5)
+    result$AUC<-auc_binary(y,p); result$ACC<-mean(pred==y)
+    result$BACC<-mean(c(mean(pred[y==0]==0),mean(pred[y==1]==1)))
+    result
+  },error=function(e) { result$reason<-conditionMessage(e);result })
 }
-
-##  ANCOMBC2 
-get_diff_taxa_ancombc2 <- function(rel_adj,
-                                   meta_df,
-                                   fdr_cutoff = 0.05,
-                                   lfc_cutoff = 0,
-                                   group_col = "Case_Or_Control",
-                                   pseudo_depth = 1e6) {
-  
-  common_samples <- intersect(rownames(rel_adj), rownames(meta_df))
-  
-  rel_adj <- rel_adj[common_samples, , drop = FALSE]
-  meta_df <- meta_df[common_samples, , drop = FALSE]
-  
-  rel_adj <- rel_adj[, colSums(rel_adj, na.rm = TRUE) > 0, drop = FALSE]
-  
-  if (nrow(rel_adj) < 10) {
-    message("ANCOMBC2 skipped: fewer than 10 samples.")
-    return(NULL)
-  }
-  
-  if (ncol(rel_adj) < 1) {
-    message("ANCOMBC2 skipped: no taxa after filtering.")
-    return(NULL)
-  }
-  
-  if (!group_col %in% colnames(meta_df)) {
-    message("ANCOMBC2 skipped: group column not found.")
-    return(NULL)
-  }
-  
-  if (length(unique(meta_df[[group_col]])) < 2) {
-    message("ANCOMBC2 skipped: only one phenotype group.")
-    return(NULL)
-  }
-  
-  meta_df[[group_col]] <- factor(meta_df[[group_col]], levels = c("control", "case"))
-  
-  pseudo_count <- round(rel_adj * pseudo_depth)
-  pseudo_count[pseudo_count < 0] <- 0
-  
-  pseudo_count <- pseudo_count[, colSums(pseudo_count, na.rm = TRUE) > 0, drop = FALSE]
-  
-  if (ncol(pseudo_count) < 1) {
-    message("ANCOMBC2 skipped: no taxa after pseudo-count conversion.")
-    return(NULL)
-  }
-  
-  otu <- otu_table(t(pseudo_count), taxa_are_rows = TRUE)
-  sam <- sample_data(meta_df)
-  ps_tmp <- phyloseq(otu, sam)
-  
-  res <- tryCatch({
-    
-    ancombc2(
-      data = ps_tmp,
-      assay_name = "counts",
-      tax_level = NULL,
-      fix_formula = group_col,
-      rand_formula = NULL,
-      p_adj_method = "BH",
-      prv_cut = 0,
-      lib_cut = 0,
-      s0_perc = 0.05,
-      group = group_col,
-      struc_zero = FALSE,
-      neg_lb = FALSE,
-      alpha = fdr_cutoff,
-      n_cl = 1,
-      verbose = FALSE,
-      global = FALSE,
-      pairwise = FALSE,
-      dunnet = FALSE,
-      trend = FALSE
-    )
-    
-  }, error = function(e) {
-    
-    message("ANCOMBC2 failed: ", e$message)
-    return(NULL)
-    
-  })
-  
-  if (is.null(res)) {
-    return(NULL)
-  }
-  
-  ancom_res <- as.data.frame(res$res)
-  
-  lfc_col <- paste0("lfc_", group_col, "case")
-  se_col <- paste0("se_", group_col, "case")
-  w_col <- paste0("W_", group_col, "case")
-  p_col <- paste0("p_", group_col, "case")
-  q_col <- paste0("q_", group_col, "case")
-  diff_col <- paste0("diff_", group_col, "case")
-  
-  if (!lfc_col %in% colnames(ancom_res)) {
-    lfc_col <- grep("^lfc_.*case$", colnames(ancom_res), value = TRUE)[1]
-  }
-  
-  if (!se_col %in% colnames(ancom_res)) {
-    se_col <- grep("^se_.*case$", colnames(ancom_res), value = TRUE)[1]
-  }
-  
-  if (!w_col %in% colnames(ancom_res)) {
-    w_col <- grep("^W_.*case$", colnames(ancom_res), value = TRUE)[1]
-  }
-  
-  if (!p_col %in% colnames(ancom_res)) {
-    p_col <- grep("^p_.*case$", colnames(ancom_res), value = TRUE)[1]
-  }
-  
-  if (!q_col %in% colnames(ancom_res)) {
-    q_col <- grep("^q_.*case$", colnames(ancom_res), value = TRUE)[1]
-  }
-  
-  if (!diff_col %in% colnames(ancom_res)) {
-    diff_col <- grep("^diff_.*case$", colnames(ancom_res), value = TRUE)[1]
-  }
-  
-  if (is.na(lfc_col) || is.na(q_col)) {
-    message("Cannot find lfc or qvalue columns in ANCOMBC2 result.")
-    message("Available columns are:")
-    print(colnames(ancom_res))
-    return(NULL)
-  }
-  
-  if ("taxon" %in% colnames(ancom_res)) {
-    taxa_col <- "taxon"
-  } else {
-    ancom_res$taxon_tmp <- rownames(ancom_res)
-    taxa_col <- "taxon_tmp"
-  }
-  
-  marker_df <- ancom_res %>%
-    mutate(
-      Taxa = .data[[taxa_col]],
-      lfc = .data[[lfc_col]],
-      se = if (!is.na(se_col)) .data[[se_col]] else NA_real_,
-      W = if (!is.na(w_col)) .data[[w_col]] else NA_real_,
-      pvalue = if (!is.na(p_col)) .data[[p_col]] else NA_real_,
-      qvalue_BH = .data[[q_col]],
-      diff_abn = if (!is.na(diff_col)) .data[[diff_col]] else qvalue_BH < fdr_cutoff
-    ) %>%
-    select(Taxa, lfc, se, W, pvalue, qvalue_BH, diff_abn) %>%
-    filter(
-      !is.na(qvalue_BH),
-      qvalue_BH < fdr_cutoff,
-      abs(lfc) >= lfc_cutoff
-    ) %>%
-    arrange(qvalue_BH, desc(abs(lfc)))
-  
-  return(marker_df)
+select_ml <- function(method,sm,counts) {
+  x <- clr_profiles(counts,sm$sample_id)
+  y <- as.integer(sm$group=="case")
+  keep <- colSums(!is.finite(x))==0&apply(x,2,stats::sd)>0
+  x <- x[,keep,drop=FALSE]
+  if(ncol(x)<2L||length(unique(y))<2L||min(table(y))<3L) stop("Insufficient variable features or class samples")
+  fit_one(method,x,y,sm$study)
 }
-
-## randomforest
-run_lodo_rf <- function(rel_mat_uncorrected,
-                        meta_df,
-                        features,
-                        study_run_list) {
-  
-  batches <- names(study_run_list)
-  
-  if (length(features) == 0 || length(batches) < 2) {
-    return(NULL)
+classify_consistency <- function(markers,da,studies) {
+  if(!length(markers)) return(tibble::tibble(taxon=character(),n_studies=integer(),n_positive=integer(),n_negative=integer(),n_zero=integer(),n_missing=integer(),status=character()))
+  tab <- tidyr::crossing(taxon=unique(markers),study=studies) |>
+    dplyr::left_join(dplyr::select(da,taxon,study,effect),by=c("taxon","study"))
+  tab |> dplyr::group_by(taxon) |>
+    dplyr::summarise(n_studies=dplyr::n(),n_positive=sum(is.finite(effect)&effect>0),
+      n_negative=sum(is.finite(effect)&effect<0),n_zero=sum(is.finite(effect)&effect==0),
+      n_missing=sum(!is.finite(effect)),.groups="drop") |>
+    dplyr::mutate(status=dplyr::case_when(
+      n_positive>0&n_negative>0~"Inconsistent",
+      n_positive+n_negative==0~"Not evaluable",
+      n_positive+n_negative==n_studies~"Consistent",
+      TRUE~"Missing"))
+}
+fig4_root <- Sys.getenv("FIG4_WORK_DIR","data/processed/Figure4")
+dir.create(fig4_root,recursive=TRUE,showWarnings=FALSE)
+fig4_root <- normalizePath(fig4_root,mustWork=TRUE)
+full_dir <- file.path(fig4_root,"marker_consistency_all_studies_V2")
+for(d in c(full_dir,file.path(fig4_root,"checkpoints"))) dir.create(d,recursive=TRUE,showWarnings=FALSE)
+n_perm <- as.integer(Sys.getenv("WEDICS_N_PERM","1000")); workers <- as.integer(Sys.getenv("WEDICS_N_WORKERS","1"))
+stopifnot(is.finite(n_perm),n_perm>=1L,is.finite(workers),workers>=1L)
+if(n_perm!=1000L) warning("Non-publication permutation count: outputs are a pilot only")
+input_paths <- vapply(c("ps.16s_261029.rds","final_disease_site_counts_261029.csv","nine_combos_project_classification_261029.csv"),raw_file,character(1))
+signature <- list(md5=unname(tools::md5sum(input_paths)),
+                  code=unname(tools::md5sum("Figure4.R")),
+                  struc_zero=ANCOM_STRUCTURAL_ZERO,min_mean_ra=MIN_MEAN_RA,n_perm=n_perm,
+                  ANCOMBC=as.character(packageVersion("ANCOMBC")))
+writeLines(c(capture.output(str(signature)),capture.output(sessionInfo())),file.path(fig4_root,"analysis_provenance.txt"))
+cohort <- load_case_control_cohorts(); counts <- cohort$counts; samples <- cohort$samples; plan <- cohort$plan
+write_table(plan |> mutate(studies=vapply(studies,paste,character(1),collapse=";")),file.path(fig4_root,"analysis_plan.csv"))
+write_table(samples |> count(Combo,disease,Body_Site,study,group,name="N"),file.path(fig4_root,"cohort_counts.csv"))
+full_markers <- list(); full_support <- list(); full_da <- list(); batch_tables <- list(); batch_support <- list(); folds <- list(); ml_errors <- list()
+non_ml <- c("WeDiCS (90% null)","MMUPHin + ANCOM-BC2 (q < 0.05)","Mean ES (top 50)","RRA (p < 0.10)","Voting (>=50%)","All taxa")
+main_methods <- c(non_ml,"LASSO")
+for(i in seq_len(nrow(plan))) {
+  z <- plan[i,]; key <- paste(z$disease,z$Body_Site,sep="__")
+  message("Figure 4: ",key)
+  sm <- samples |> filter(Combo==z$Combo) |> arrange(study,sample_id)
+  studies <- z$studies[[1]]
+  da <- study_effects(sm,counts)
+  if(!setequal(unique(da$study),studies)) stop("Missing original ANCOM-BC2 study effects: ",key)
+  full_da[[key]] <- da |> mutate(disease=z$disease,Body_Site=z$Body_Site,site_key=key)
+  ###Fig4A/B
+  corrected <- mmuphin_correct(sm,counts)
+  a <- batch_r2(corrected$before,corrected$md); b <- batch_r2(corrected$after,corrected$md)
+  batch_tables[[key]] <- tibble(disease=z$disease,Body_Site=z$Body_Site,n_studies=length(studies),n_samples=nrow(sm),
+    R2_before=a[["R2"]],R2_after=b[["R2"]],p_before=a[["p_value"]],p_after=b[["p_value"]])
+  mm <- mmuphin_markers(sm,counts,corrected)
+  bs <- crossing(taxon=mm$taxon,study=studies) |> left_join(select(mm,taxon,corrected_effect=effect,corrected_q=q_value),by="taxon") |>
+    left_join(select(da,taxon,study,raw_effect=effect),by=c("taxon","study")) |>
+    mutate(supported=is.finite(raw_effect)&raw_effect!=0&sign(raw_effect)==sign(corrected_effect))
+  batch_support[[key]] <- bs |> group_by(taxon) |> summarise(n_studies=n(),n_support=sum(supported),
+    support_proportion=n_support/n_studies,corrected_effect=first(corrected_effect),corrected_q=first(corrected_q),.groups="drop") |>
+    mutate(disease=z$disease,Body_Site=z$Body_Site,support_class=case_when(n_support==0~"0",n_support==n_studies~"100%",
+      support_proportion<.5~"<50%",support_proportion==.5~"50%",TRUE~">50%"))
+  wd <- select_wedics(sm,counts,da,i,TRUE,file.path(fig4_root,"checkpoints",paste0("full_",key,".rds")),signature,n_perm,workers)
+  write_table(wd,file.path(full_dir,paste0("full_WEDICS_q90_",key,".csv")))
+  full_sel <- setNames(list(wd$taxon[wd$selected],mm$taxon,mean_es_markers(da),rra_markers(da,studies),
+    vote_markers(da,studies),rownames(counts)[rowSums(counts[,sm$sample_id,drop=FALSE]>0)>0]),non_ml)
+  ###Fig4D
+  full_lasso <- tryCatch(select_ml("LASSO",sm,counts),error=function(e)e)
+  if(inherits(full_lasso,"error")) { ml_errors[[paste0(key,"_full")]] <- tibble(key=key,held_out="FULL",method="LASSO",reason=conditionMessage(full_lasso)); full_sel[["LASSO"]]<-character() }
+  else full_sel[["LASSO"]]<-full_lasso$markers
+  for(m in names(full_sel)) {
+    ids <- unique(full_sel[[m]])
+    full_markers[[paste(key,m)]] <- tibble(disease=rep(z$disease,length(ids)),Body_Site=rep(z$Body_Site,length(ids)),method=rep(m,length(ids)),taxon=ids)
+    support <- classify_consistency(ids,da,studies)
+    if(nrow(support)) full_support[[paste(key,m)]] <- support |> mutate(disease=z$disease,Body_Site=z$Body_Site,method=m)
   }
-  
-  features <- intersect(features, colnames(rel_mat_uncorrected))
-  
-  if (length(features) == 0) {
-    return(NULL)
-  }
-  
-  clean_features <- make.names(features)
-  
-  X <- rel_mat_uncorrected[, features, drop = FALSE]
-  colnames(X) <- clean_features
-  
-  Y <- meta_df$Case_Or_Control
-  names(Y) <- rownames(meta_df)
-  
-  study_results <- list()
-  
-  for (b in batches) {
-    
-    test_runs <- study_run_list[[b]]
-    test_runs <- intersect(test_runs, rownames(meta_df))
-    
-    if (length(test_runs) == 0) {
-      next
+  ###Fig4C / FigS5A/B
+  for(held in studies) {
+    message("  Held out: ",held)
+    train <- sm |> filter(study!=held); test <- sm |> filter(study==held)
+    stopifnot(length(intersect(train$sample_id,test$sample_id))==0L,!held%in%unique(train$study))
+    if("BioSample"%in%names(sm)) {
+      btr<-train$BioSample[!is.na(train$BioSample)&nzchar(train$BioSample)]
+      bte<-test$BioSample[!is.na(test$BioSample)&nzchar(test$BioSample)]
+      if(length(intersect(btr,bte))) stop("Repeated BioSample across outer folds: ",key," / ",held,". Use the deduplicated final dataset.")
     }
-    
-    train_runs <- setdiff(rownames(meta_df), test_runs)
-    
-    X_train <- X[train_runs, , drop = FALSE]
-    Y_train <- Y[train_runs]
-    
-    X_test <- X[test_runs, , drop = FALSE]
-    Y_test <- Y[test_runs]
-    
-    if (length(unique(Y_train)) < 2) {
-      next
+    tr_studies <- setdiff(studies,held); dtrain <- da |> filter(study%in%tr_studies)
+    safeheld <- gsub("[^A-Za-z0-9_.-]+","_",held)
+    wdtr <- select_wedics(train,counts,dtrain,i,FALSE,file.path(fig4_root,"checkpoints",paste0("outer_",key,"__",safeheld,".rds")),signature,n_perm,workers)
+    write_table(wdtr,file.path(fig4_root,"outer_wedics",paste0(key,"__",safeheld,".csv")))
+    mmtr <- tryCatch(mmuphin_markers(train,counts),error=function(e)e)
+    selections <- setNames(list(wdtr$taxon[wdtr$selected],if(inherits(mmtr,"error")) character() else mmtr$taxon,
+       mean_es_markers(dtrain),rra_markers(dtrain,tr_studies),vote_markers(dtrain,tr_studies),
+       rownames(counts)[rowSums(counts[,train$sample_id,drop=FALSE]>0)>0]),non_ml)
+    error_map <- list()
+    if(inherits(mmtr,"error")) error_map[[non_ml[2]]] <- conditionMessage(mmtr)
+    for(m in METHODS) {
+      ft <- tryCatch(select_ml(m,train,counts),error=function(e)e)
+      if(inherits(ft,"error")) { selections[[m]]<-character(); error_map[[m]]<-conditionMessage(ft) }
+      else selections[[m]]<-ft$markers
     }
-    
-    rf_model <- randomForest(
-      x = X_train,
-      y = Y_train,
-      ntree = 500
-    )
-    
-    preds_prob <- predict(
-      rf_model,
-      newdata = X_test,
-      type = "prob"
-    )[, "case"]
-    
-    preds_class <- predict(
-      rf_model,
-      newdata = X_test,
-      type = "response"
-    )
-    
-    acc_val <- sum(preds_class == Y_test) / length(Y_test)
-    
-    auc_val <- NA
-    
-    if (length(unique(Y_test)) == 2) {
-      tryCatch({
-        
-        roc_obj <- roc(
-          response = Y_test,
-          predictor = preds_prob,
-          levels = c("control", "case"),
-          direction = "<",
-          quiet = TRUE
-        )
-        
-        auc_val <- roc_obj$auc
-        
-      }, error = function(e) {
-        auc_val <- NA
-      })
-    }
-    
-    study_results[[b]] <- data.frame(
-      Test_Study = b,
-      Num_Test_Samples = length(Y_test),
-      AUC = ifelse(is.na(auc_val), NA, round(as.numeric(auc_val), 4)),
-      ACC = round(acc_val, 4),
-      stringsAsFactors = FALSE
-    )
+    res <- bind_rows(lapply(names(selections),function(m) {
+      v <- common_rf(train,test,selections[[m]],m,counts)
+      if(!is.null(error_map[[m]])) v$reason <- error_map[[m]]
+      v
+    })) |> mutate(disease=z$disease,Body_Site=z$Body_Site,test_study=held,n_train=nrow(train),n_test=nrow(test),
+      n_train_studies=length(tr_studies),evaluator="Common random forest",.before=1)
+    folds[[paste(key,held)]] <- res
   }
-  
-  if (length(study_results) == 0) {
-    return(NULL)
-  }
-  
-  return(bind_rows(study_results))
+  rm(corrected);gc(FALSE)
 }
 
-run_one_group <- function(ps,
-                          study_df,
-                          body_site,
-                          disease,
-                          fdr_cutoff = 0.05,
-                          lfc_cutoff = 0,
-                          outdir = "PCoA_MMUPHin_ANCOMBC2") {
-  
-  message("Processing group: ", body_site, " | ", disease)
-  sub_study <- study_df %>%
-    filter(
-      Body_Site == body_site,
-      Disease == disease
-    )
-  
-  if (nrow(sub_study) == 0) {
-    return(NULL)
-  }
-  run_list <- list()
-  
-  for (sid in seq_len(nrow(sub_study))) {
-    
-    runs <- microbiome::meta(ps) %>%
-      filter(
-        Body_Site == sub_study$Body_Site[sid],
-        Project_ID == sub_study$Project_ID[sid],
-        Phenotype %in% c(sub_study$Case[sid], sub_study$Control[sid])
-      ) %>%
-      pull(Run)
-    
-    if (length(runs) > 0) {
-      run_list[[sid]] <- runs
-    }
-  }
-  
-  all_runs <- unique(unlist(run_list))
-  
-  if (length(all_runs) < 10) {
-    message("Skipped: fewer than 10 runs.")
-    return(NULL)
-  }
-  ps_sub <- prune_samples(sample_names(ps) %in% all_runs, ps)
-  ps_sub <- prune_taxa(taxa_sums(ps_sub) > 0, ps_sub)
-  
-  if (nsamples(ps_sub) < 10) {
-    message("Skipped: fewer than 10 samples after pruning.")
-    return(NULL)
-  }
-  meta <- data.frame(sample_data(ps_sub), stringsAsFactors = FALSE)
-  
-  meta$Case_Or_Control <- factor(
-    meta$Case_Or_Control,
-    levels = c("control", "case")
-  )
-  
-  meta$Project_ID <- factor(meta$Project_ID)
-  
-  if (length(unique(meta$Case_Or_Control)) < 2) {
-    message("Skipped: only one phenotype group.")
-    return(NULL)
-  }
-  
-  study_run_list <- list()
-  
-  for (sid in seq_len(nrow(sub_study))) {
-    
-    matched_runs <- meta %>%
-      filter(
-        Body_Site == sub_study$Body_Site[sid],
-        Project_ID == sub_study$Project_ID[sid],
-        Phenotype %in% c(sub_study$Case[sid], sub_study$Control[sid])
-      ) %>%
-      rownames()
-    
-    if (length(matched_runs) > 0) {
-      study_run_list[[sub_study$study[sid]]] <- matched_runs
-    }
-  }
-  
-  otu_mat <- as(otu_table(ps_sub), "matrix")
-  
-  if (taxa_are_rows(ps_sub)) {
-    otu_mat <- t(otu_mat)
-  }
-  
-  otu_mat <- otu_mat[, colSums(otu_mat) > 0, drop = FALSE]
-  
-  rel_mat_uncorrected <- sweep(
-    otu_mat,
-    1,
-    rowSums(otu_mat),
-    "/"
-  )
-  
-  rel_mat_uncorrected[is.na(rel_mat_uncorrected)] <- 0
-  
-  rel_mat_t <- t(rel_mat_uncorrected)
-  
-  rel_adj_t <- apply_mmuphin_rel(
-    rel_mat_taxa_by_samples = rel_mat_t,
-    meta_df = meta
-  )
-  
-  rel_adj_t[rel_adj_t < 0] <- 0
-  
-  rel_adj_tmp <- t(rel_adj_t)
-  
-  rel_adj_tmp <- rel_adj_tmp[rowSums(rel_adj_tmp) > 0, , drop = FALSE]
-  
-  rel_adj_corrected <- sweep(
-    rel_adj_tmp,
-    1,
-    rowSums(rel_adj_tmp),
-    "/"
-  )
-  
-  rel_adj_corrected[is.na(rel_adj_corrected)] <- 0
-  
-  rel_adj_corrected <- rel_adj_corrected[
-    ,
-    colSums(rel_adj_corrected, na.rm = TRUE) > 0,
-    drop = FALSE
-  ]
-  
-  meta_adj <- meta[rownames(rel_adj_corrected), , drop = FALSE]
-  
-  rel_mat_uncorrected <- rel_mat_uncorrected[
-    rownames(meta_adj),
-    ,
-    drop = FALSE
-  ]
-  rel_mat_uncorrected <- rel_mat_uncorrected[
-    ,
-    colSums(rel_mat_uncorrected, na.rm = TRUE) > 0,
-    drop = FALSE
-  ]
-  
-  taxa_before <- colnames(rel_mat_uncorrected)[
-    colSums(rel_mat_uncorrected, na.rm = TRUE) > 0
-  ]
-  
-  taxa_after <- colnames(rel_adj_corrected)[
-    colSums(rel_adj_corrected, na.rm = TRUE) > 0
-  ]
-  
-  taxa_count_df <- data.frame(
-    Body_Site = body_site,
-    Disease = disease,
-    Num_Samples_Before_Correction = nrow(rel_mat_uncorrected),
-    Num_Samples_After_Correction = nrow(rel_adj_corrected),
-    Num_Taxa_Before_Correction = length(unique(taxa_before)),
-    Num_Taxa_After_Correction = length(unique(taxa_after)),
-    Num_Taxa_Both = length(intersect(taxa_before, taxa_after)),
-    Num_Taxa_Only_Before = length(setdiff(taxa_before, taxa_after)),
-    Num_Taxa_Only_After = length(setdiff(taxa_after, taxa_before)),
-    stringsAsFactors = FALSE
-  )
-  
-  taxa_detail_df <- full_join(
-    data.frame(
-      Body_Site = body_site,
-      Disease = disease,
-      Taxa = taxa_before,
-      Before_Correction = TRUE,
-      stringsAsFactors = FALSE
-    ),
-    data.frame(
-      Body_Site = body_site,
-      Disease = disease,
-      Taxa = taxa_after,
-      After_Correction = TRUE,
-      stringsAsFactors = FALSE
-    ),
-    by = c("Body_Site", "Disease", "Taxa")
-  ) %>%
-    mutate(
-      Before_Correction = ifelse(is.na(Before_Correction), FALSE, Before_Correction),
-      After_Correction = ifelse(is.na(After_Correction), FALSE, After_Correction),
-      Taxa_Status = case_when(
-        Before_Correction & After_Correction ~ "Both",
-        Before_Correction & !After_Correction ~ "Only_Before",
-        !Before_Correction & After_Correction ~ "Only_After"
-      )
-    )
-  
-  marker_df <- get_diff_taxa_ancombc2(
-    rel_adj = rel_adj_corrected,
-    meta_df = meta_adj,
-    fdr_cutoff = fdr_cutoff,
-    lfc_cutoff = lfc_cutoff,
-    group_col = "Case_Or_Control",
-    pseudo_depth = 1e6
-  )
-  
-  if (is.null(marker_df) || nrow(marker_df) == 0) {
-    
-    message("No significant ANCOMBC2 markers found.")
-    
-    return(
-      list(
-        detailed_summary = NULL,
-        features = character(0),
-        marker_lfc = NULL,
-        taxa_count = taxa_count_df,
-        taxa_detail = taxa_detail_df
-      )
-    )
-  }
-  
-  diff_features <- marker_df$Taxa
-  num_features <- length(diff_features)
-  
-  message("Number of ANCOMBC2 markers: ", num_features)
-  lodo_res_df <- NULL
-  
-  if (length(study_run_list) >= 2) {
-    
-    lodo_res_df <- run_lodo_rf(
-      rel_mat_uncorrected = rel_mat_uncorrected,
-      meta_df = meta_adj,
-      features = diff_features,
-      study_run_list = study_run_list
-    )
-    
-  } else {
-    
-    message("LODO-RF skipped: fewer than 2 studies.")
-    
-  }
-  
-  if (!is.null(lodo_res_df)) {
-    
-    lodo_res_df$Body_Site <- body_site
-    lodo_res_df$Disease <- disease
-    lodo_res_df$Num_Sig_Features <- num_features
-    
-    lodo_res_df <- lodo_res_df %>%
-      select(
-        Body_Site,
-        Disease,
-        Num_Sig_Features,
-        Test_Study,
-        Num_Test_Samples,
-        AUC,
-        ACC
-      )
-  }
-  marker_df$Body_Site <- body_site
-  marker_df$Disease <- disease
-  marker_df$Num_Sig_Features <- num_features
-  
-  marker_df <- marker_df %>%
-    select(
-      Body_Site,
-      Disease,
-      Num_Sig_Features,
-      Taxa,
-      lfc,
-      se,
-      W,
-      pvalue,
-      qvalue_BH,
-      diff_abn
-    )
-  
-  return(
-    list(
-      detailed_summary = lodo_res_df,
-      features = diff_features,
-      marker_lfc = marker_df,
-      taxa_count = taxa_count_df,
-      taxa_detail = taxa_detail_df
-    )
-  )
+full_marker_table <- bind_rows(full_markers); support <- bind_rows(full_support)
+write_table(bind_rows(full_da),file.path(full_dir,"original_study_ANCOMBC2_all.csv"))
+write_table(full_marker_table,file.path(full_dir,"full_cohort_selected_markers.csv"))
+write_table(support,file.path(full_dir,"marker_consistency_detail.csv"))
+write_table(bind_rows(batch_tables),file.path(fig4_root,"batch_R2_before_after.csv"))
+write_table(bind_rows(batch_support),file.path(fig4_root,"marker_directional_support.csv"))
+if(length(ml_errors)) write_table(bind_rows(ml_errors),file.path(fig4_root,"full_model_selection_failures.csv"))
+detail <- bind_rows(folds)
+stopifnot(!anyDuplicated(detail[c("disease","Body_Site","test_study","method")]),
+          nrow(detail)==sum(plan$n_studies)*(length(non_ml)+length(METHODS)))
+write_table(detail,file.path(fig4_root,"LOSO_all_methods_folds.csv"))
+summary <- detail |> group_by(disease,Body_Site,method) |>
+  summarise(n_folds=n(),n_valid=sum(is.finite(AUC)),n_no_markers=sum(!is.finite(AUC)&reason=="No markers selected",na.rm=TRUE),
+    n_other_failures=sum(!is.finite(AUC))-n_no_markers,mean_AUC=mean_finite(AUC),mean_ACC=mean_finite(ACC),
+    mean_BACC=mean_finite(BACC),mean_markers=mean(n_markers),.groups="drop")
+write_table(summary,file.path(fig4_root,"LOSO_all_methods_summary.csv"))
+overall <- summary |> group_by(method) |> summarise(n_valid_combinations=sum(is.finite(mean_AUC)),
+  overall_mean_AUC=mean_finite(mean_AUC),.groups="drop")
+write_table(overall,file.path(fig4_root,"LOSO_all_methods_overall.csv"))
+ml_overall <- overall |> filter(method%in%METHODS) |> arrange(desc(overall_mean_AUC),method)
+if(nrow(ml_overall)&&ml_overall$method[1]!="LASSO") warning("Recalculated best ML method is not LASSO; manuscript/figure require review")
+status_counts <- crossing(plan |> select(disease,Body_Site),method=main_methods,status=c("Consistent","Inconsistent","Missing")) |>
+  left_join(support |> filter(status!="Not evaluable") |> count(disease,Body_Site,method,status,name="n"),
+    by=c("disease","Body_Site","method","status")) |>
+  mutate(n=replace_na(n,0L)) |> group_by(disease,Body_Site,method) |>
+  mutate(n_markers=sum(n),proportion=ifelse(n_markers>0,n/n_markers,NA_real_)) |> ungroup()
+write_table(status_counts,file.path(full_dir,"marker_consistency_by_disease_site.csv"))
+method_summary <- status_counts |> group_by(method,status) |> summarise(mean_proportion=mean_finite(proportion),
+  n_valid_combos=sum(is.finite(proportion)),.groups="drop")
+write_table(method_summary,file.path(full_dir,"marker_consistency_method_means.csv"))
+marker_counts <- crossing(plan |> select(disease,Body_Site),method=main_methods) |>
+  left_join(full_marker_table |> count(disease,Body_Site,method,name="n_markers"),by=c("disease","Body_Site","method")) |>
+  mutate(n_markers=replace_na(n_markers,0L))
+write_table(marker_counts,file.path(full_dir,"full_cohort_marker_counts.csv"))
+count_tests <- bind_rows(lapply(combn(main_methods,2,simplify=FALSE),function(m) {
+  a <- marker_counts |> filter(method==m[1]) |> arrange(disease,Body_Site)
+  b <- marker_counts |> filter(method==m[2]) |> arrange(disease,Body_Site)
+  p <- if(all(a$n_markers==b$n_markers)) 1 else wilcox.test(a$n_markers,b$n_markers,paired=TRUE,exact=FALSE)$p.value
+  tibble(method1=m[1],method2=m[2],P=p)
+})) |> mutate(Q_BH=p.adjust(P,method="BH"))
+write_table(count_tests,file.path(fig4_root,"TableS2_marker_count_pairwise_Wilcoxon.csv"))
+out <- FIGURE_DIR
+save_panel <- function(p,name,w,h) {
+  ggsave(file.path(out,paste0(name,".pdf")),p,width=w,height=h,bg="white",limitsize=FALSE)
+  ggsave(file.path(out,paste0(name,".png")),p,width=w,height=h,dpi=300,bg="white",limitsize=FALSE)
 }
-
-groups <- cc.study_use %>%
-  distinct(Body_Site, Disease) %>%
-  filter(
-    !is.na(Body_Site),
-    !is.na(Disease)
-  )
-
-result_list <- vector("list", nrow(groups))
-
-for (i in seq_len(nrow(groups))) {
-  
-  current_site <- groups$Body_Site[i]
-  current_disease <- groups$Disease[i]
-  
-  message(
-    sprintf(
-      "\n--- [%d/%d] Running MMUPHin + ANCOMBC2 + LODO-RF: %s | %s ---",
-      i,
-      nrow(groups),
-      current_site,
-      current_disease
-    )
-  )
-  
-  result_list[[i]] <- run_one_group(
-    ps = ps.16s,
-    study_df = cc.study_use,
-    body_site = current_site,
-    disease = current_disease,
-    fdr_cutoff = 0.05,
-    lfc_cutoff = 0
-  )
+site_order <- c("Asthma / Sputum","Tuberculosis / Sputum","COPD / Bronchus","COPD / Sputum","Rhinosinusitis / Nasal","COVID-19 / Throat")
+site_labels <- setNames(c("AS-Sputum","TB-Sputum","COPD-Bronchus","COPD-Sputum","CRS-Nasal","COVID-19-Throat"),site_order)
+short_site <- function(x) ifelse(x%in%names(site_labels),site_labels[x],x)
+###Fig4A
+a <- bind_rows(batch_tables) |> mutate(site=factor(paste(disease,Body_Site,sep=" / "),levels=rev(site_order)))
+pA <- ggplot(a,aes(y=site)) + geom_segment(aes(x=100*R2_after,xend=100*R2_before,yend=site),colour="#9F9F9F",linewidth=1) +
+  geom_point(aes(x=100*R2_before,colour="Before correction",shape="Before correction"),size=3.5) +
+  geom_point(aes(x=100*R2_after,colour="MMUPHin corrected",shape="MMUPHin corrected"),size=4) +
+  scale_colour_manual(values=c("Before correction"="#D9535A","MMUPHin corrected"="#477FB5")) +
+  scale_shape_manual(values=c("Before correction"=16,"MMUPHin corrected"=17)) + scale_y_discrete(labels=short_site) +
+  labs(x="Study batch R² (%)",y=NULL,colour=NULL,shape=NULL)+theme_bw(base_size=13)+theme(legend.position="bottom",panel.grid.minor=element_blank())
+###Fig4B
+b <- bind_rows(batch_support) |> mutate(site=paste(disease,Body_Site,sep=" / ")) |> count(site,support_class,name="n") |>
+  complete(site=site_order,support_class=c("0","<50%","50%",">50%","100%"),fill=list(n=0L)) |>
+  group_by(site) |> mutate(proportion=if(sum(n)>0)n/sum(n) else NA_real_) |> ungroup() |>
+  mutate(site=factor(site,levels=rev(site_order)),support_class=factor(support_class,levels=c("100%",">50%","50%","<50%","0")))
+write_table(b,file.path(fig4_root,"Figure4B_values.csv"))
+pB <- ggplot(b,aes(x=proportion,y=site,fill=support_class))+geom_col(width=.76,na.rm=TRUE)+
+  scale_fill_manual(values=c("0"="#C45C2C","<50%"="#E9A168","50%"="#E8D667",">50%"="#78BA7B","100%"="#238A60"),breaks=c("0","<50%","50%",">50%","100%"))+
+  scale_x_continuous(labels=scales::percent_format(),breaks=seq(0,1,.25),limits=c(0,1),expand=c(0,0))+scale_y_discrete(labels=short_site)+
+  labs(x="Proportion of corrected markers",y=NULL,fill="Directional support")+theme_bw(base_size=13)+theme(panel.grid.minor=element_blank(),panel.grid.major.y=element_blank())
+heatmap_values <- function(methods) {
+  c <- summary |> filter(method%in%methods) |> mutate(site=paste(disease,Body_Site,sep=" / "))
+  overall_rows <- c |> group_by(method) |> summarise(mean_AUC=mean_finite(mean_AUC),.groups="drop") |> mutate(site="Overall mean")
+  order <- overall_rows |> arrange(desc(mean_AUC),method) |> pull(method)
+  bind_rows(c,overall_rows) |> mutate(method=factor(method,levels=rev(order)),site=factor(site,levels=c(site_order,"Overall mean"))) |>
+    group_by(site) |> mutate(is_max=is.finite(mean_AUC)&mean_AUC==max(mean_AUC,na.rm=TRUE)) |> ungroup() |>
+    mutate(label=ifelse(is.finite(mean_AUC),sprintf("%.2f",mean_AUC),"NA"),
+      label=paste0(label,ifelse(!is.na(n_no_markers)&n_no_markers>0,"*",""),ifelse(!is.na(n_other_failures)&n_other_failures>0,"†","")),
+      fill_value=ifelse(is.finite(mean_AUC)&mean_AUC>=.5,mean_AUC,NA_real_))
 }
-
-result_list <- result_list[!sapply(result_list, is.null)]
-
-
-if (length(result_list) > 0) {
-  
-  ml_detailed_df <- bind_rows(
-    lapply(result_list, function(x) x$detailed_summary)
-  )
-  
-  marker_lfc_df <- bind_rows(
-    lapply(result_list, function(x) x$marker_lfc)
-  )
-  
-  taxa_count_df <- bind_rows(
-    lapply(result_list, function(x) x$taxa_count)
-  )
-  
-  taxa_detail_df <- bind_rows(
-    lapply(result_list, function(x) x$taxa_detail)
-  )
-  if (!is.null(ml_detailed_df) && nrow(ml_detailed_df) > 0) {
-    
-    ml_summary_df <- ml_detailed_df %>%
-      group_by(Body_Site, Disease) %>%
-      summarise(
-        Num_Studies_Tested = n(),
-        Num_Sig_Features = mean(Num_Sig_Features, na.rm = TRUE),
-        Mean_AUC = round(mean(AUC, na.rm = TRUE), 4),
-        Median_AUC = round(median(AUC, na.rm = TRUE), 4),
-        Mean_ACC = round(mean(ACC, na.rm = TRUE), 4),
-        Median_ACC = round(median(ACC, na.rm = TRUE), 4),
-        .groups = "drop"
-      ) %>%
-      arrange(desc(Mean_AUC))
-    
-  } else {
-    
-    ml_summary_df <- data.frame()
-    
-  }
-  
-  
-  if (!is.null(ml_detailed_df) && nrow(ml_detailed_df) > 0) {
-    write.csv(
-      ml_detailed_df,
-      "LODO_Detailed_Machine_Learning_Results_ANCOMBC2.csv",
-      row.names = FALSE
-    )
-  }
-  
-  if (!is.null(ml_summary_df) && nrow(ml_summary_df) > 0) {
-    write.csv(
-      ml_summary_df,
-      "LODO_Mean_Machine_Learning_Results_ANCOMBC2.csv",
-      row.names = FALSE
-    )
-  }
-  
-  if (!is.null(marker_lfc_df) && nrow(marker_lfc_df) > 0) {
-    write.csv(
-      marker_lfc_df,
-      "MMUPHin_ANCOMBC2_Markers_LFC.csv",
-      row.names = FALSE
-    )
-  }
-  
-  write.csv(
-    taxa_count_df,
-    "Taxa_Count_Before_After_MMUPHin_By_BodySite_Disease.csv",
-    row.names = FALSE
-  )
-  
-  write.csv(
-    taxa_detail_df,
-    "Taxa_Detail_Before_After_MMUPHin_By_BodySite_Disease.csv",
-    row.names = FALSE
-  )
-  
-  message("\n============= Results Exported =============")
-  
-  if (!is.null(ml_detailed_df) && nrow(ml_detailed_df) > 0) {
-    message("Saved to: LODO_Detailed_Machine_Learning_Results_ANCOMBC2.csv")
-  }
-  
-  if (!is.null(ml_summary_df) && nrow(ml_summary_df) > 0) {
-    message("Saved to: LODO_Mean_Machine_Learning_Results_ANCOMBC2.csv")
-  }
-  
-  if (!is.null(marker_lfc_df) && nrow(marker_lfc_df) > 0) {
-    message("Saved to: MMUPHin_ANCOMBC2_Markers_LFC.csv")
-  }
-  
-  message("Saved to: Taxa_Count_Before_After_MMUPHin_By_BodySite_Disease.csv")
-  message("Saved to: Taxa_Detail_Before_After_MMUPHin_By_BodySite_Disease.csv")
-  
-  message("\n============= Taxa count before and after MMUPHin =============")
-  print(taxa_count_df)
-  
-  message("\n============= Taxa detail status summary =============")
-  print(
-    taxa_detail_df %>%
-      group_by(Body_Site, Disease, Taxa_Status) %>%
-      summarise(
-        Num_Taxa = n_distinct(Taxa),
-        .groups = "drop"
-      )
-  )
-  
-  if (!is.null(ml_detailed_df) && nrow(ml_detailed_df) > 0) {
-    message("\n============= Head of LODO detailed results =============")
-    print(head(ml_detailed_df, 10))
-  }
-  
-  if (!is.null(ml_summary_df) && nrow(ml_summary_df) > 0) {
-    message("\n============= Head of LODO mean results =============")
-    print(head(ml_summary_df, 10))
-  }
-  
-  if (!is.null(marker_lfc_df) && nrow(marker_lfc_df) > 0) {
-    message("\n============= Head of ANCOMBC2 marker lfc results =============")
-    print(head(marker_lfc_df, 10))
-  }
-  
-} else {
-  
-  message("No valid groups to process.")
-  
+heatmap_plot <- function(c) ggplot(c,aes(x=site,y=method))+geom_tile(aes(fill=fill_value),colour="white",linewidth=1.2)+
+  geom_text(aes(label=label,colour=ifelse(is_max,"#D21F2A","#20323D"),fontface=ifelse(is.finite(mean_AUC)&mean_AUC>=.70,"bold","plain")),size=4.2,show.legend=FALSE)+
+  scale_colour_identity()+scale_fill_gradient(low="#FFFFFF",high="#85BC95",limits=c(.5,1),na.value="white")+
+  scale_x_discrete(drop=FALSE,labels=short_site)+labs(x=NULL,y=NULL,fill="Mean AUC")+theme_minimal(base_size=13)+
+  theme(axis.text.x=element_text(angle=38,hjust=1),panel.grid=element_blank())
+###Fig4C
+c <- heatmap_values(main_methods);write_table(c,file.path(fig4_root,"Figure4C_values.csv"));pC<-heatmap_plot(c)
+###FigS5A
+cs <- heatmap_values(METHODS);write_table(cs,file.path(fig4_root,"FigureS5A_six_ML_values.csv"));ps5a<-heatmap_plot(cs)
+###Fig4D
+d <- method_summary |> mutate(method=factor(method,levels=rev(levels(c$method))),status=factor(status,levels=c("Consistent","Missing","Inconsistent")))
+write_table(d,file.path(fig4_root,"Figure4D_values.csv"))
+pD<-ggplot(d,aes(x=method,y=mean_proportion,fill=status))+geom_col(width=.68,colour="white",linewidth=.5,na.rm=TRUE)+
+  geom_text(aes(label=ifelse(is.finite(mean_proportion)&mean_proportion>=.065,sprintf("%.2f",mean_proportion),"")),position=position_stack(vjust=.5),colour="white",fontface="bold",size=3.4,na.rm=TRUE)+
+  scale_fill_manual(values=c("Consistent"="#1D9E89","Missing"="#929D9D","Inconsistent"="#F0A122"),breaks=c("Consistent","Inconsistent","Missing"))+
+  scale_y_continuous(breaks=seq(0,1,.25),expand=c(0,0))+coord_cartesian(ylim=c(0,1))+labs(x=NULL,y="Mean proportion of selected markers",fill=NULL)+
+  theme_bw(base_size=13)+theme(axis.text.x=element_text(angle=35,hjust=1),legend.position="bottom",panel.grid.minor=element_blank())
+save_panel(pA,"Figure4A",8,5.3);save_panel(pB,"Figure4B",8,5.3);save_panel(pC,"Figure4C",11,6.4);save_panel(pD,"Figure4D",11,6)
+###Fig4A-D
+save_panel((pA+pB)/(pC+pD)+plot_annotation(tag_levels="A"),"Figure4_ABCD",20,15)
+save_panel(ps5a,"FigureS5A_six_ML_common_RF",11,6)
+###FigS5B
+s5b <- detail |> filter(method=="WeDiCS (90% null)",is.finite(AUC))
+write_table(s5b,file.path(fig4_root,"FigureS5B_WeDiCS_sample_size_AUC.csv"))
+if(nrow(s5b)>2L&&length(unique(s5b$n_test))>1L&&length(unique(s5b$AUC))>1L) {
+  tst <- cor.test(s5b$n_test,s5b$AUC,method="spearman",exact=FALSE)
+  write_table(data.frame(rho=unname(tst$estimate),P=tst$p.value,N=nrow(s5b)),file.path(fig4_root,"FigureS5B_Spearman.csv"))
+  p <- ggplot(s5b,aes(x=n_test,y=AUC,colour=Body_Site))+geom_point(size=2.5)+theme_classic()+labs(x="Held-out study sample size",y="AUC")
+  save_panel(p,"FigureS5B_exploratory",7,4.5)
 }
-
-
-###########Fig4D#########
-data <- read_rds("5_methos_10_prelevence_disease_correct_new2")
-cc.study <- read_tsv("case_control_study_1112.txt")
-study_use <- c(
-  "cc.study110", "cc.study111", "cc.study112",
-  "cc.study95", "cc.study96", "cc.study97", "cc.study98",
-  "cc.study17", "cc.study18", "cc.study20",
-  "cc.study113", "cc.study114", "cc.study115",
-  "cc.study28", "cc.study29", "cc.study33",
-  "cc.study27", "cc.study34",
-  "cc.study62", "cc.study63",
-  "cc.study42"
-)
-cc.study_use <- cc.study[cc.study$study %in% study_use, ]
-cc.study_use <- cc.study_use %>%
-  mutate(
-    Disease = case_when(
-      Case == "Tuberculosis" ~ "TB",
-      Case == "COVID-19" ~ "COVID-19",
-      Case == "Asthma" ~ "AS",
-      Case == "Chronic Obstructive Pulmonary Disease" ~ "COPD",
-      Case == "Respiratory Syncytial Virus Infection" ~ "RSV",
-      TRUE ~ "CRS"
-    )
-  )
-df <- merge(cc.study_use, data, by = "study")
-df$lfc <- -1 * df$lfc
-df_unique <- df %>%
-  group_by(Taxa, study) %>%
-  filter(qvalue_BH == min(qvalue_BH, na.rm = TRUE)) %>%
-  ungroup()
-df_correct <- read.csv("MMUPHin_ANCOMBC2_Markers_LFC.csv")
-library(dplyr)
-library(ggplot2)
-library(tidyr)
-library(forcats)
-total_study_df <- df_unique %>%
-  distinct(Body_Site, Disease, study) %>%
-  count(Body_Site, Disease, name = "n_total_studies")
-direction_check_df <- df_unique %>%
-  inner_join(
-    df_correct %>%
-      select(
-        Body_Site,
-        Disease,
-        Taxa,
-        corrected_lfc = lfc,
-        corrected_qvalue = qvalue_BH
-      ),
-    by = c("Body_Site", "Disease", "Taxa")
-  ) %>%
-  mutate(
-    raw_sign = sign(lfc),
-    corrected_sign = sign(corrected_lfc),
-    same_direction = raw_sign == corrected_sign
-  ) %>%
-  group_by(Body_Site, Disease, Taxa) %>%
-  summarise(
-    corrected_lfc = first(corrected_lfc),
-    corrected_qvalue = first(corrected_qvalue),
-    
-    n_detected_studies = n_distinct(study),
-    n_same_direction = sum(same_direction, na.rm = TRUE),
-    n_opposite_direction = sum(!same_direction, na.rm = TRUE),
-    
-    sign_consistency_detected = n_same_direction / n_detected_studies,
-    
-    mean_raw_lfc = mean(lfc, na.rm = TRUE),
-    median_raw_lfc = median(lfc, na.rm = TRUE),
-    sd_raw_lfc = sd(lfc, na.rm = TRUE),
-    
-    .groups = "drop"
-  ) %>%
-  left_join(
-    total_study_df,
-    by = c("Body_Site", "Disease")
-  ) %>%
-  mutate(
-    detection_rate = n_detected_studies / n_total_studies,
-    sign_consistency_all = n_same_direction / n_total_studies,
-    
-    corrected_lfc_z = ifelse(
-      !is.na(sd_raw_lfc) & sd_raw_lfc > 0,
-      (corrected_lfc - mean_raw_lfc) / sd_raw_lfc,
-      NA_real_
-    ),
-    
-    group_label = paste(Body_Site, Disease, sep = " | ")
-  )
-
-write.csv(
-  direction_check_df,
-  "Direction_Consistency_All_Markers.csv",
-  row.names = FALSE
-)
-
-consistency_summary_df <- direction_check_df %>%
-  group_by(Body_Site, Disease) %>%
-  summarise(
-    n_markers = n(),
-    mean_sign_consistency_all = mean(sign_consistency_all, na.rm = TRUE),
-    median_sign_consistency_all = median(sign_consistency_all, na.rm = TRUE),
-    q25_sign_consistency_all = quantile(sign_consistency_all, 0.25, na.rm = TRUE),
-    q75_sign_consistency_all = quantile(sign_consistency_all, 0.75, na.rm = TRUE),
-    min_sign_consistency_all = min(sign_consistency_all, na.rm = TRUE),
-    max_sign_consistency_all = max(sign_consistency_all, na.rm = TRUE),
-    mean_detection_rate = mean(detection_rate, na.rm = TRUE),
-    median_detection_rate = median(detection_rate, na.rm = TRUE),
-    .groups = "drop"
-  ) %>%
-  arrange(median_sign_consistency_all)
-
-write.csv(
-  consistency_summary_df,
-  "Sign_Consistency_Distribution_Summary_By_BodySite_Disease.csv",
-  row.names = FALSE
-)
-
-library(dplyr)
-library(ggplot2)
-library(forcats)
-library(scales)
-direction_check_df <- read.csv("Direction_Consistency_All_Markers.csv")
-support_class_df <- direction_check_df %>%
-  mutate(
-    group_label = paste(Disease,Body_Site,  sep = " - "),
-    support_class = case_when(
-      n_same_direction == 0 ~ "No study supports",
-      n_same_direction == n_total_studies ~ "All studies support",
-      n_same_direction > n_total_studies / 2 ~ "Majority supports",
-      n_same_direction == n_total_studies / 2 ~ "Half supports",
-      TRUE ~ "Minority supports"
-    ),
-    support_class = factor(
-      support_class,
-      levels = rev(c(
-        "No study supports",
-        "Minority supports",
-        "Half supports",
-        "Majority supports",
-        "All studies support"
-      ))
-    )
-  ) %>%
-  count(group_label, support_class, name = "n_markers") %>%
-  group_by(group_label) %>%
-  mutate(
-    prop_markers = n_markers / sum(n_markers),
-    label_text = ifelse(
-      prop_markers >= 0.04,
-      paste0(n_markers),
-      ""
-    )
-  ) %>%
-  ungroup()
-
-group_order_df <- support_class_df %>%
-  mutate(
-    support_score = as.numeric(support_class)
-  ) %>%
-  group_by(group_label) %>%
-  summarise(
-    mean_support_score = weighted.mean(
-      support_score,
-      w = prop_markers,
-      na.rm = TRUE
-    ),
-    .groups = "drop"
-  ) %>%
-  arrange(mean_support_score)
-
-support_class_df <- support_class_df %>%
-  mutate(
-    group_label = factor(group_label, levels = group_order_df$group_label)
-  )
-
-ggplot(
-  support_class_df,
-  aes(
-    x = group_label,
-    y = prop_markers,
-    fill = support_class
-  )
-) +
-  geom_col(
-    width = 0.75,
-    color = "white",
-    linewidth = 0.2
-  ) +
-  # geom_text(
-  #  aes(label = n_markers),
-  # position = position_stack(vjust = 0.5),
-  #  size = 3
-  #) +
-  coord_flip() +
-  scale_y_continuous(
-    labels = percent_format(accuracy = 1),
-    expand = expansion(mult = c(0, 0.02))
-  ) +
-  scale_fill_manual(
-    values = c(
-      "No study supports" = "#D95F02",
-      "Minority supports" = "#F4A261",
-      "Half supports" = "#F6D55C",
-      "Majority supports" = "#7BC96F",
-      "All studies support" = "#1A9850"
-    )
-  ) +
-  labs(
-    x = "",
-    y = "Proportion of markers",
-    fill = "Directional support",
-    # title = "Categorized directional support of batch-corrected markers",
-    #  subtitle = "Numbers inside bars indicate marker counts"
-  ) +
-  theme_bw() +
-  theme(
-    aspect.ratio = 1,
-    panel.grid.major.y = element_blank(),
-    panel.grid.minor = element_blank(),
-    legend.position = "right",
-    axis.text.y = element_text(size = 10),
-    axis.text.x = element_text(size = 10),
-    plot.title = element_text(face = "bold", size = 13),
-    plot.subtitle = element_text(size = 10)
-  )
-
-#########Fig4E############
-library(dplyr)
-library(tidyr)
-library(ggplot2)
-
-df_correct <- data.frame(
-  Combo = rep(c("TB-Sputum", "CRS-Nasal", "COPD-Bronchus", 
-                "AS-Sputum", "COVID-19-Throat", "RSV-Nasopharynx"), each = 2),
-  Metric = rep(c("Mean AUC", "Mean ACC"), times = 6),
-  Value = c(0.77, 0.63,
-            0.72, 0.64,
-            0.71, 0.62,
-            0.67, 0.71,
-            0.67, 0.64,
-            0.63, 0.62)
-)
-
-df_WeDiCS <- data.frame(
-  Combo = rep(c("TB-Sputum", "CRS-Nasal", "COPD-Bronchus", 
-                "AS-Sputum", "COVID-19-Throat", "RSV-Nasopharynx"), each = 2),
-  Metric = rep(c("Mean AUC", "Mean ACC"), times = 6),
-  Prob_Value = c(0.80, 0.65,
-                 0.71, 0.63,
-                 0.74, 0.69,
-                 0.82, 0.76,
-                 0.74, 0.63,
-                 0.72, 0.70)
-)
-
-combo_order <- c("TB-Sputum", "CRS-Nasal", "COPD-Bronchus", 
-                 "AS-Sputum", "COVID-19-Throat", "RSV-Nasopharynx")
-
-plot_df <- bind_rows(
-  df_WeDiCS %>%
-    transmute(
-      Combo,
-      Metric,
-      Group = "WeDiCS",
-      Value = Prob_Value
-    ),
-  df_correct %>%
-    transmute(
-      Combo,
-      Metric,
-      Group = "Batch correction",
-      Value = Value
-    )
-) %>%
-  mutate(
-    Combo = factor(Combo, levels = combo_order),
-    Group = factor(Group, levels = c("WeDiCS", "Batch correction"))
-  )
-
-segment_df <- plot_df %>%
-  pivot_wider(
-    names_from = Group,
-    values_from = Value
-  )
-
-ggplot() +
-  geom_segment(
-    data = segment_df,
-    aes(
-      x = Combo,
-      xend = Combo,
-      y = `Batch correction`,
-      yend = WeDiCS
-    ),
-    color = "grey60",
-    linewidth = 0.6
-  ) +
-  geom_point(
-    data = plot_df,
-    aes(x = Combo, y = Value, color = Group),
-    size = 2.2
-  ) +
-  facet_wrap(~ Metric, nrow = 1, scales = "free_y") +
-  scale_color_manual(
-    values = c(
-      "WeDiCS" = "#E6862A",
-      "Batch correction" = "#355C8A"
-    )
-  ) +
-  labs(
-    x = NULL,
-    y = NULL,
-    color = "Group"
-  ) +
-  theme_bw(base_size = 12) +
-  theme(
-    strip.background = element_blank(),
-    strip.text = element_text(size = 12),
-    axis.text.x = element_text(
-      angle = 35,
-      hjust = 1,
-      vjust = 1
-    ),
-    panel.grid.minor = element_blank(),
-    panel.grid.major.x = element_blank(),
-    legend.position = "right"
-  )

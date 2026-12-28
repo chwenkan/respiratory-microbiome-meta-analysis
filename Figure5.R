@@ -1,1045 +1,436 @@
-library(UpSetR)
-library(VennDiagram) 
-library(ggplot2)
-library(dplyr)
+# Figure 5
+# Packages referenced (including embedded helpers): ANCOMBC, dplyr, ggplot2, pROC, patchwork, phyloseq, randomForest, tibble, tidyr.
+
+options(stringsAsFactors = FALSE)
+Sys.setenv(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+RAW_DIR <- normalizePath("data/raw", mustWork=FALSE)
+PROCESSED_DIR <- "data/processed"
+FIGURE_DIR <- "figures"
+for (d in c(PROCESSED_DIR, FIGURE_DIR, "data/models", "logs"))
+  dir.create(d, recursive=TRUE, showWarnings=FALSE)
+raw_file <- function(name) {
+  p <- file.path(RAW_DIR,name)
+  if(!file.exists(p)) stop("Required original input missing: ",p,call.=FALSE)
+  normalizePath(p,mustWork=TRUE)
+}
+write_table <- function(x,path) {
+  dir.create(dirname(path),recursive=TRUE,showWarnings=FALSE)
+  utils::write.csv(as.data.frame(x),path,row.names=FALSE,na="")
+}
+mean_finite <- function(x) if(any(is.finite(x))) mean(x[is.finite(x)]) else NA_real_
+read_final_ps <- function(path=raw_file("ps.16s_261029.rds"), genus=TRUE) {
+  ps <- readRDS(path)
+  if(!inherits(ps,"phyloseq")) stop("Expected a phyloseq object: ",path)
+  m <- as(phyloseq::sample_data(ps),"data.frame")
+  needed <- c("Project_ID","Body_Site","Phenotype")
+  if(!all(needed %in% names(m))) stop("Missing metadata: ",paste(setdiff(needed,names(m)),collapse=", "))
+  if(phyloseq::nsamples(ps)!=39841L || length(unique(na.omit(m$Project_ID)))!=325L)
+    stop("Wrong final dataset snapshot: expected 39,841 samples and 325 projects. Check the cleaned, deduplicated RDS.")
+  if(!genus) return(ps)
+  x <- as(phyloseq::otu_table(ps),"matrix")
+  if(!phyloseq::taxa_are_rows(ps)) x <- t(x)
+  if(any(!is.finite(x)) || any(x<0) || any(abs(x-round(x))>1e-6))
+    stop("The final input must contain nonnegative integer counts")
+  if(!"Genus" %in% phyloseq::rank_names(ps))
+    stop("Genus taxonomy is required for this workflow")
+  tx <- as(phyloseq::tax_table(ps),"matrix")
+  g <- trimws(as.character(tx[rownames(x),"Genus"]))
+  ok <- !is.na(g)&nzchar(g)&!tolower(g)%in%c("na","unknown","unclassified")
+  if(!all(ok)) message("Excluding ",sum(!ok)," rows without identifiable genus labels")
+  if(all(ok)&&!anyDuplicated(g)&&identical(rownames(x),g)) return(ps)
+  x <- rowsum(x[ok,,drop=FALSE],g[ok],reorder=FALSE)
+  if(!nrow(x)||any(colSums(x)<=0)) stop("Empty genus profiles after genus aggregation")
+  tt <- matrix(rownames(x),ncol=1,dimnames=list(rownames(x),"Genus"))
+  phyloseq::phyloseq(phyloseq::otu_table(x,taxa_are_rows=TRUE),
+    phyloseq::tax_table(tt),phyloseq::sample_data(m[colnames(x),,drop=FALSE]))
+}
+counts_metadata <- function(ps) {
+  x <- as(phyloseq::otu_table(ps),"matrix")
+  if(!phyloseq::taxa_are_rows(ps)) x <- t(x)
+  m <- as(phyloseq::sample_data(ps),"data.frame")
+  m$sample_id <- rownames(m)
+  stopifnot(!anyDuplicated(m$sample_id),all(m$sample_id%in%colnames(x)),!anyDuplicated(rownames(x)))
+  list(counts=x,meta=m)
+}
+read_project_classification <- function(path=raw_file("nine_combos_project_classification_261029.csv")) {
+  needed <- c("Combo","Disease","Body_Site","Project_ID","control_phenotypes")
+  for(enc in c("UTF-8-BOM","GB18030")) {
+    tab <- tryCatch(suppressWarnings(utils::read.csv(path,check.names=FALSE,
+                       fileEncoding=enc,colClasses="character")),error=function(e) NULL)
+    if(!is.null(tab)&&all(needed%in%names(tab))&&nrow(tab)>0&&all(stats::complete.cases(tab[,needed])))
+      return(tab[,needed,drop=FALSE])
+  }
+  lines <- readLines(path,encoding="bytes",warn=FALSE)
+  fields <- strsplit(lines,",",fixed=TRUE)
+  if(any(lengths(fields)<12L)) stop("Cannot parse classification CSV; export its five required fields as a clean UTF-8 CSV")
+  txt <- paste(vapply(fields,function(x) paste(x[seq_len(12)],collapse=","),character(1)),collapse="\n")
+  tab <- utils::read.csv(text=txt,check.names=FALSE,colClasses="character")
+  if(!all(needed%in%names(tab))) stop("Missing required classification fields")
+  tab[,needed,drop=FALSE]
+}
+load_case_control_cohorts <- function(ps=read_final_ps()) {
+  obj <- counts_metadata(ps); m <- obj$meta; x <- obj$counts
+  final <- utils::read.csv(raw_file("final_disease_site_counts_261029.csv"),
+             check.names=FALSE,fileEncoding="UTF-8-BOM")
+  needed <- c("Combo","Disease","Body_Site","retained_projects","include_3plus","projects_remaining")
+  if(!all(needed%in%names(final))) stop("Missing fields in final disease-site inventory: ",paste(setdiff(needed,names(final)),collapse=", "))
+  final <- final[as.logical(final$include_3plus)&final$projects_remaining>=3,,drop=FALSE]
+  if(nrow(final)!=6L) stop("Expected exactly six eligible disease-site combinations")
+  retained <- dplyr::bind_rows(lapply(seq_len(nrow(final)),function(i) {
+    z <- final[i,]; data.frame(Combo=z$Combo,Disease=z$Disease,Body_Site=z$Body_Site,
+      Project_ID=trimws(strsplit(as.character(z$retained_projects),";",fixed=TRUE)[[1]]))
+  }))
+  cl <- read_project_classification()
+  projects <- dplyr::inner_join(retained,cl,by=c("Combo","Disease","Body_Site","Project_ID"))
+  stopifnot(nrow(projects)==nrow(retained),!anyDuplicated(projects[c("Combo","Project_ID")]))
+  cases <- list(Asthma="Asthma",COPD="Chronic Obstructive Pulmonary Disease",
+    `COVID-19`="COVID-19",CRS=c("Chronic Rhinosinusitis","Chronic Rhinosinusitis without Nasal Polyps"),
+    Rhinosinusitis=c("Chronic Rhinosinusitis","Chronic Rhinosinusitis without Nasal Polyps"),Tuberculosis="Tuberculosis")
+  samples <- dplyr::bind_rows(lapply(seq_len(nrow(projects)),function(i) {
+    z<-projects[i,]; ca<-cases[[as.character(z$Disease)]]
+    co<-trimws(strsplit(as.character(z$control_phenotypes),";",fixed=TRUE)[[1]])
+    if(!length(ca)||!length(co)||anyNA(co)||any(!nzchar(co))||length(intersect(ca,co)))
+      stop("Ambiguous case/control definitions: ",z$Combo," / ",z$Project_ID)
+    ix <- which(m$Project_ID==z$Project_ID & m$Body_Site==z$Body_Site & m$Phenotype%in%c(ca,co))
+    a <- m[ix,,drop=FALSE]
+    a$Combo <- as.character(z$Combo); a$disease <- if(z$Disease=="CRS") "Rhinosinusitis" else as.character(z$Disease)
+    a$study <- as.character(z$Project_ID); a$group <- ifelse(a$Phenotype%in%ca,"case","control")
+    if(!setequal(unique(a$group),c("case","control"))) stop("No complete case-control group: ",z$Combo," / ",z$Project_ID)
+    a
+  }))
+  samples <- dplyr::distinct(samples,Combo,study,sample_id,.keep_all=TRUE)
+  stopifnot(all(samples$sample_id%in%colnames(x)),!anyDuplicated(samples[c("Combo","study","sample_id")]))
+  plan <- dplyr::summarise(dplyr::group_by(samples,Combo,disease,Body_Site),
+    studies=list(sort(unique(study),method="radix")),n_studies=dplyr::n_distinct(study),n_samples=dplyr::n(),.groups="drop")
+  plan <- dplyr::arrange(plan,disease,Body_Site)
+  stopifnot(nrow(plan)==6L,all(plan$n_studies>=3L))
+  list(counts=x,meta=m,samples=samples,plan=plan,projects=projects)
+}
+ANCOM_STRUCTURAL_ZERO <- identical(Sys.getenv("ANCOM_STRUCTURAL_ZERO","FALSE"),"TRUE")
+MIN_MEAN_RA <- as.numeric(Sys.getenv("ANCOM_MIN_MEAN_RA","0.00001"))
+if(!is.finite(MIN_MEAN_RA)||MIN_MEAN_RA<0) stop("Invalid ANCOM_MIN_MEAN_RA")
+ancom_effects <- function(x,group,min_ra=MIN_MEAN_RA) {
+  x <- round(as.matrix(x)); group <- factor(group,levels=c("control","case"))
+  empty <- tibble::tibble(taxon=character(),effect=numeric(),p_value=numeric(),q_value=numeric())
+  if(ncol(x)!=length(group)||anyNA(group)||length(unique(group))<2L) stop("Invalid case-control comparison")
+  if(any(!is.finite(x))||any(x<0)||any(colSums(x)<=0)) stop("Invalid ANCOM-BC2 input counts")
+  keep <- rowMeans(x>0)>=.10 & rowMeans(sweep(x,2,colSums(x),"/"))>=min_ra
+  x <- x[keep,,drop=FALSE]
+  if(nrow(x)) x<-x[apply(x,1,stats::var)>0,,drop=FALSE]
+  if(nrow(x)<2L) return(empty)
+  md <- data.frame(group=group,row.names=colnames(x))
+  fit <- ANCOMBC::ancombc2(phyloseq::phyloseq(phyloseq::otu_table(x,taxa_are_rows=TRUE),phyloseq::sample_data(md)),
+    tax_level=NULL,assay_name="counts",fix_formula="group",p_adj_method="BH",prv_cut=.10,lib_cut=0,s0_perc=.05,
+    group="group",struc_zero=ANCOM_STRUCTURAL_ZERO,pseudo_sens=TRUE,neg_lb=TRUE,alpha=.05,n_cl=1,
+    global=FALSE,pairwise=FALSE,dunnet=FALSE,trend=FALSE,verbose=FALSE)
+  r <- as.data.frame(fit$res,check.names=FALSE)
+  col <- function(pre) {
+    v <- grep(paste0("^",pre,"_.*groupcase$"),names(r),value=TRUE)
+    if(length(v)!=1L) stop("Unexpected ANCOM-BC2 coefficient: ",pre)
+    v[[1]]
+  }
+  tibble::tibble(taxon=as.character(r$taxon),effect=as.numeric(r[[col("lfc")]]),
+    p_value=as.numeric(r[[col("p")]]),q_value=as.numeric(r[[col("q")]]))
+}
+clr_profiles <- function(counts,ids,reference=rownames(counts)) {
+  stopifnot(all(ids%in%colnames(counts)),all(reference%in%rownames(counts)),length(reference)>0)
+  z<-log(counts[,ids,drop=FALSE]+.5)
+  t(sweep(z,2,colMeans(z[reference,,drop=FALSE]),"-"))
+}
+auc_binary <- function(y,p) {
+  if(length(unique(y))!=2L||any(!is.finite(p))) return(NA_real_)
+  as.numeric(pROC::auc(pROC::roc(as.integer(y),p,levels=c(0,1),direction="<",quiet=TRUE)))
+}
+pstar <- function(p) ifelse(is.na(p),"NA",ifelse(p<.001,"***",ifelse(p<.01,"**",ifelse(p<.05,"*","ns"))))
+options(stringsAsFactors=FALSE)
+suppressPackageStartupMessages({
+  library(phyloseq)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(randomForest)
+  library(pROC)
+  library(patchwork)
+})
+DATA_DIR <- normalizePath(Sys.getenv("FIG4_WORK_DIR","data/processed/Figure4"),mustWork=TRUE)
+OUT_DIR <- "data/processed/Figure5"
+dir.create(OUT_DIR,recursive=TRUE,showWarnings=FALSE)
+MARKER_DIR <- file.path(DATA_DIR,"marker_consistency_all_studies_V2")
+DISEASES <- c("Asthma","COPD","Tuberculosis")
+set.seed(20261118)
+save_csv <- function(x,name) {
+  write.csv(as.data.frame(x),file.path(OUT_DIR,name),row.names=FALSE,na="")
+}
+read_csv <- function(path) {
+  if(!file.exists(path)) stop("Missing input: ",path)
+  read.csv(path,check.names=FALSE)
+}
+save_figure <- function(p,name,width,height) {
+  ggsave(file.path(FIGURE_DIR,paste0(name,".png")),p,
+         width=width,height=height,dpi=300,bg="white")
+  ggsave(file.path(FIGURE_DIR,paste0(name,".pdf")),p,
+         width=width,height=height,bg="white")
+}
+selected <- read_csv(file.path(MARKER_DIR,"full_cohort_selected_markers.csv")) |>
+  filter(method=="WeDiCS (90% null)",Body_Site=="Sputum",
+         disease %in% DISEASES) |>
+  distinct(disease,taxon)
+stopifnot(setequal(unique(selected$disease),DISEASES),
+          !anyDuplicated(selected[c("disease","taxon")]))
+sets <- split(selected$taxon,selected$disease)
+membership <- data.frame(taxon=sort(unique(selected$taxon))) |>
+  mutate(Asthma=taxon %in% sets$Asthma,
+         COPD=taxon %in% sets$COPD,
+         Tuberculosis=taxon %in% sets$Tuberculosis,
+         n_diseases=as.integer(Asthma)+as.integer(COPD)+as.integer(Tuberculosis),
+         region=case_when(
+           Asthma & COPD & Tuberculosis ~ "Asthma + COPD + Tuberculosis",
+           Asthma & COPD ~ "Asthma + COPD",
+           Asthma & Tuberculosis ~ "Asthma + Tuberculosis",
+           COPD & Tuberculosis ~ "COPD + Tuberculosis",
+           Asthma ~ "Asthma",COPD ~ "COPD",TRUE ~ "Tuberculosis"))
+observed_counts <- data.frame(Disease=DISEASES,Observed=as.integer(lengths(sets)[DISEASES]),Manuscript=c(36L,54L,51L))
+save_csv(observed_counts,"Figure5_manuscript_marker_count_check.csv")
+if(any(observed_counts$Observed!=observed_counts$Manuscript)||nrow(membership)!=100L) warning("Figure 5 marker counts differ from manuscript; rerun/reconcile before submission")
+save_csv(membership,"Figure5_marker_membership.csv")
+score_file <- function(d) file.path(MARKER_DIR,
+  paste0("full_WEDICS_q90_",d,"__Sputum.csv"))
+scores <- bind_rows(lapply(DISEASES,function(d) {
+  read_csv(score_file(d)) |>
+    filter(taxon %in% membership$taxon) |>
+    transmute(disease=d,taxon,selected=as.logical(selected),
+              direction=case_when(P>Q ~ "Increase",P<Q ~ "Decrease",
+                                  TRUE ~ NA_character_))
+}))
+stopifnot(!anyDuplicated(scores[c("disease","taxon")]),
+          all(selected$taxon %in% scores$taxon))
+selected_directions <- scores |>
+  filter(selected,!is.na(direction)) |>
+  select(disease,taxon,direction)
+stopifnot(nrow(selected_directions)==nrow(selected))
+direction_by_taxon <- selected_directions |>
+  group_by(taxon) |>
+  summarise(n_selected=n(),n_directions=n_distinct(direction),.groups="drop")
+venn_detail <- membership |>
+  left_join(direction_by_taxon,by="taxon") |>
+  mutate(direction_class=case_when(
+    n_diseases==1 ~ "Not applicable",
+    n_directions==1 ~ "Same enrichment direction",
+    TRUE ~ "Opposite enrichment direction"))
+venn_counts <- venn_detail |>
+  group_by(region) |>
+  summarise(n=n(),same_direction=sum(direction_class=="Same enrichment direction"),
+            opposite_direction=sum(direction_class=="Opposite enrichment direction"),
+            .groups="drop")
+if(sum(venn_counts$n)!=100L||sum(venn_counts$same_direction)!=24L||sum(venn_counts$opposite_direction)!=10L)
+  warning("Figure 5A overlaps differ from manuscript")
+save_csv(venn_detail,"Figure5A_marker_direction_detail.csv")
+save_csv(venn_counts,"Figure5A_venn_region_counts.csv")
+pair_spec <- data.frame(a=c("Asthma","Asthma","COPD"),
+                        b=c("COPD","Tuberculosis","Tuberculosis"))
+pair_detail <- bind_rows(lapply(seq_len(nrow(pair_spec)),function(i) {
+  a <- pair_spec$a[i]; b <- pair_spec$b[i]
+  data.frame(taxon=sort(union(sets[[a]],sets[[b]]))) |>
+    left_join(scores |> filter(disease==a) |>
+      select(taxon,direction_a=direction,selected_a=selected),by="taxon") |>
+    left_join(scores |> filter(disease==b) |>
+      select(taxon,direction_b=direction,selected_b=selected),by="taxon") |>
+    mutate(pair=paste(a,b,sep=" vs "),
+           both_markers=coalesce(selected_a,FALSE)&coalesce(selected_b,FALSE),
+           category=case_when(
+             is.na(direction_a)|is.na(direction_b) ~ "Missing",
+             both_markers & direction_a!=direction_b ~ "Inconsistent (all markers)",
+             both_markers & direction_a==direction_b ~ "Consistent (all markers)",
+             direction_a!=direction_b ~ "Inconsistent (some markers)",
+             TRUE ~ "Consistent (some markers)"))
+}))
+three_detail <- data.frame(taxon=membership$taxon) |>
+  left_join(scores |> filter(disease=="Asthma") |>
+    select(taxon,AS_direction=direction,AS_selected=selected),by="taxon") |>
+  left_join(scores |> filter(disease=="COPD") |>
+    select(taxon,COPD_direction=direction,COPD_selected=selected),by="taxon") |>
+  left_join(scores |> filter(disease=="Tuberculosis") |>
+    select(taxon,TB_direction=direction,TB_selected=selected),by="taxon") |>
+  mutate(across(ends_with("_selected"),~coalesce(.x,FALSE)))
+classify_three <- function(dirs,selected) {
+  if(anyNA(dirs)) return("Missing")
+  if(length(unique(dirs))==1L) {
+    if(all(selected)) return("Consistent (all markers)")
+    return("Consistent (some markers)")
+  }
+  if(all(selected)) "Inconsistent (all markers)" else "Inconsistent (some markers)"
+}
+three_detail$category <- vapply(seq_len(nrow(three_detail)),function(i) {
+  z <- three_detail[i,]
+  classify_three(c(z$AS_direction,z$COPD_direction,z$TB_direction),
+                 as.logical(c(z$AS_selected,z$COPD_selected,z$TB_selected)))
+},character(1))
+three_detail$pair <- "Asthma vs COPD vs Tuberculosis"
+categories <- c("Inconsistent (all markers)",
+                "Inconsistent (some markers)","Missing",
+                "Consistent (some markers)",
+                "Consistent (all markers)")
+summary_counts <- bind_rows(
+  pair_detail |> count(pair,category,name="n"),
+  three_detail |> count(pair,category,name="n")) |>
+  complete(pair,category=categories,fill=list(n=0L)) |>
+  group_by(pair) |>
+  mutate(total_markers=sum(n),proportion=n/total_markers) |>
+  ungroup()
+stopifnot(all(abs((summary_counts |> group_by(pair) |> summarise(total=sum(proportion),.groups="drop") |> pull(total))-1)<1e-10))
+if(sum(three_detail$category%in%categories[1:2])!=43L||sum(three_detail$category%in%categories[4:5])!=30L||sum(three_detail$category=="Missing")!=27L)
+  warning("Figure 5B three-disease proportions differ from manuscript")
+save_csv(pair_detail,"Figure5B_pairwise_marker_detail.csv")
+save_csv(three_detail,"Figure5B_three_disease_marker_detail.csv")
+save_csv(summary_counts,"Figure5B_direction_category_counts.csv")
+
+cohort <- load_case_control_cohorts()
+counts <- cohort$counts
+samples <- cohort$samples |> filter(Body_Site=="Sputum",disease%in%DISEASES)
+stopifnot(setequal(unique(samples$disease),DISEASES))
+save_csv(samples |> count(disease,study,group,name="n_samples"),"Figure5C_cohort_counts.csv")
+
+warning("Figure 5C uses full-cohort WeDiCS features; it is an exploratory classification analysis")
+study_sets <- lapply(DISEASES,function(d) sort(unique(samples$study[samples$disease==d])))
+names(study_sets) <- DISEASES
+stopifnot(all(lengths(study_sets)>=2L))
+folds <- expand.grid(study_sets,stringsAsFactors=FALSE)
+names(folds) <- DISEASES
+features <- intersect(membership$taxon,rownames(counts))
+stopifnot(length(features)>=2L)
+save_csv(data.frame(taxon=features),"Figure5C_fixed_WeDiCS_features.csv")
+clr <- log(counts+0.5)
+clr <- sweep(clr,2,colMeans(clr),"-")
+tasks <- c("AS vs COPD vs TB","Disease vs Control")
+make_labels <- function(sm,task) {
+  if(task==tasks[1]) sm <- sm |> filter(group=="case")
+  sm <- sm |> mutate(label=case_when(
+    task==tasks[2] & group=="case" ~ "Disease",
+    group=="control" ~ "Control",TRUE ~ disease))
+  sm |> distinct(sample_id,.keep_all=TRUE)
+}
+auc_ovr <- function(truth,prob,classes) {
+  mean(vapply(classes,function(k) {
+    yy <- truth==k
+    if(length(unique(yy))<2L) return(NA_real_)
+    as.numeric(pROC::auc(pROC::roc(yy,prob[,k],direction="<",quiet=TRUE)))
+  },numeric(1)))
+}
+fit_fold <- function(i,task) {
+  held <- unique(as.character(unlist(folds[i,,drop=FALSE],use.names=FALSE)))
+  sm <- make_labels(samples,task)
+  tr <- sm |> filter(!study %in% held)
+  te <- sm |> filter(study %in% held)
+  classes <- if(task==tasks[2]) c("Disease","Control") else DISEASES
+  out <- data.frame(task=task,fold=i,held_out=paste(held,collapse=";"),
+                    n_train=nrow(tr),n_test=nrow(te),n_features=length(features),
+                    AUC=NA_real_,ACC=NA_real_,reason=NA_character_)
+  if(!setequal(unique(tr$label),classes) || !setequal(unique(te$label),classes)) {
+    out$reason <- "At least one class absent in train or test"
+    return(out)
+  }
+  xtr <- data.frame(t(clr[features,tr$sample_id,drop=FALSE]),check.names=FALSE)
+  xte <- data.frame(t(clr[features,te$sample_id,drop=FALSE]),check.names=FALSE)
+  colnames(xtr) <- colnames(xte) <- make.names(features,unique=TRUE)
+  model <- randomForest::randomForest(x=xtr,y=factor(tr$label,levels=classes),ntree=500)
+  prob <- predict(model,newdata=xte,type="prob")[,classes,drop=FALSE]
+  pred <- classes[max.col(prob,ties.method="first")]
+  out$AUC <- auc_ovr(te$label,prob,classes)
+  out$ACC <- mean(pred==te$label)
+  out
+}
+performance <- bind_rows(lapply(tasks,function(task)
+  bind_rows(lapply(seq_len(nrow(folds)),fit_fold,task=task))))
+performance_summary <- performance |>
+  group_by(task) |>
+  summarise(mean_AUC=mean(AUC,na.rm=TRUE),mean_ACC=mean(ACC,na.rm=TRUE),
+            n_valid=sum(is.finite(AUC)),.groups="drop") |>
+  mutate(across(c(mean_AUC,mean_ACC),~ifelse(is.nan(.x),NA_real_,.x)))
+save_csv(performance,"Figure5C_pseudo_LOSO_folds.csv")
+save_csv(performance_summary,"Figure5C_pseudo_LOSO_summary.csv")
+theta <- seq(0,2*pi,length.out=500)
+centers <- data.frame(disease=DISEASES,
+                      cx=c(-0.9,0.9,0),cy=c(0.5,0.5,-0.8))
+circles <- bind_rows(lapply(seq_len(nrow(centers)),function(i) {
+  data.frame(disease=centers$disease[i],
+             x=centers$cx[i]+1.55*cos(theta),
+             y=centers$cy[i]+1.55*sin(theta))
+}))
+positions <- data.frame(
+  region=c("Asthma","COPD","Tuberculosis","Asthma + COPD",
+           "Asthma + Tuberculosis","COPD + Tuberculosis",
+           "Asthma + COPD + Tuberculosis"),
+  x=c(-1.43,1.43,0,0,-0.96,0.96,0),
+  y=c(1.08,1.08,-1.80,1.37,-0.49,-0.49,0.10)) |>
+  left_join(venn_counts,by="region") |>
+  mutate(n=coalesce(n,0L),same_direction=coalesce(same_direction,0L),total_label=paste(n,"markers"),
+         same_label=ifelse(same_direction>0,
+                           paste(same_direction,"same direction"),""))
+venn_palette <- c(Asthma="#C85C54",COPD="#E99B25",Tuberculosis="#168A75")
 
 ###Fig5A
-###upset-plot
-all_merge_upset <- read.table("sputum_marker_upset2.csv",header = T,sep = ",",stringsAsFactors = FALSE,quote = "",check.names=FALSE,na.strings="")
-all_merge_upset_list <- list(na.omit(all_merge_upset[,1]), na.omit(all_merge_upset[,2]), na.omit(all_merge_upset[,3]), na.omit(all_merge_upset[,4]), na.omit(all_merge_upset[,5]))   
-names(all_merge_upset_list) <- colnames(all_merge_upset[1:5])    
-upset(fromList(all_merge_upset_list),  
-      nsets = 100,     
-      nintersects = 40, 
-      order.by = "freq", 
-      keep.order = F, 
-      mb.ratio = c(0.6,0.4)
-)
+pA <- ggplot() +
+  geom_polygon(data=circles,aes(x,y,group=disease,fill=disease),
+               alpha=.14,colour=NA) +
+  geom_path(data=circles,aes(x,y,group=disease,colour=disease),linewidth=1.2) +
+  geom_text(data=positions,aes(x,y,label=total_label),fontface="bold",size=4.6) +
+  geom_text(data=positions |> filter(same_direction>0),
+            aes(x,y=y-.26,label=same_label),size=4.1) +
+  annotate("text",x=-2.34,y=1.76,label="Asthma",fontface="bold",size=5.7) +
+  annotate("text",x=2.34,y=1.76,label="COPD",fontface="bold",size=5.7) +
+  annotate("text",x=0,y=-2.38,label="Tuberculosis",fontface="bold",size=5.7) +
+  scale_fill_manual(values=venn_palette) +
+  scale_colour_manual(values=venn_palette) +
+  coord_equal(xlim=c(-2.65,2.65),ylim=c(-2.55,2.25),expand=FALSE) +
+  labs(tag="A") + theme_void(base_size=13) +
+  theme(legend.position="none",plot.tag=element_text(face="bold",size=22),
+        plot.margin=margin(8,8,8,8))
 
-##pie-plot
-sales <- c(25, 31, 2)
-brands <- c("Inconsistent","Consistent","Missing")
-pct <- round(sales / sum(sales) * 100)
-labels <- paste(brands, pct, "%", sep=" ")
-"complete" = "#16a085",
-"part"     = "grey60",
-"other"    = "#f39c12"
-my_colors <- c("#f39c12", "#16a085", "grey60")
-pie(sales, 
-    labels = labels,               
-    col = my_colors,
-    clockwise = TRUE,              
-    radius = 1      
-)
-
+category_colors <- c("Inconsistent (all markers)"="#C85C54",
+                     "Inconsistent (some markers)"="#E99B25",
+                     "Missing"="#B9C2C0",
+                     "Consistent (some markers)"="#82BFA4",
+                     "Consistent (all markers)"="#168A75")
+pair_labels <- c("Asthma vs COPD"="AS vs COPD",
+                 "Asthma vs Tuberculosis"="AS vs TB",
+                 "COPD vs Tuberculosis"="COPD vs TB",
+                 "Asthma vs COPD vs Tuberculosis"="AS vs COPD vs TB")
+bar_data <- summary_counts |>
+  mutate(category=factor(category,levels=rev(categories)),
+         pair=factor(pair,levels=rev(names(pair_labels)),
+                     labels=rev(unname(pair_labels))))
 
 ###Fig5B
-df <- read.table("AUC_ACC_compare_paint.csv",header = T,sep = ",",stringsAsFactors = FALSE,quote = "",check.names=FALSE,na.strings="")
-
-df$type <- factor(
-  df$type,
-  levels = c("Tuberculosis_Asthma",
-             "Tuberculosis_Asthma_Control",
-             "Disease_Control")
-)
-
-df$group <- factor(
-  df$group,
-  levels = c("Mean AUC", "Mean ACC")
-)
-p <- ggplot(df, aes(x = type, y = value, fill = group)) +
-  geom_col(
-    position = position_dodge(width = 0.75),
-    width = 0.65,
-    #   color = "black",
-    linewidth = 0.2
-  ) +
-  geom_text(
-    aes(label = sprintf("%.2f", value)),
-    position = position_dodge(width = 0.75),
-    vjust = -0.35,
-    size = 4
-  ) +
-  scale_fill_manual(
-    values = c("Mean AUC" = "#3C5488", "Mean ACC" = "#B55D60")
-  ) +
-  scale_y_continuous(
-    limits = c(0, 1),
-    breaks = seq(0, 1, 0.2),
-    expand = expansion(mult = c(0, 0.03))
-  ) +
-  labs(
-    x = NULL,
-    y = "Value",
-    fill = NULL
-  ) +
-  theme_bw() +
-  theme(
-    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.8),
-    axis.text.x = element_text(
-      angle = 15,
-      hjust = 1,
-      color = "black"
-    ),
-    axis.text.y = element_text(color = "black"),
-    axis.title.y = element_text(),
-    legend.background = element_blank(),
-    panel.grid.major.x = element_blank(),
-    panel.grid.minor = element_blank()
-  )
-
-ggsave("AUC_ACC_paint_new2.pdf", p, width = 4.5, height = 3.5)
-
-############TB vs AS################
-###TB vs AS   random forest
-#load package
-library(readr)
-library(dplyr)
-library(phyloseq)
-library(microbiome)
-library(randomForest)
-library(pROC)
-ps.16s <- read_rds("ps.16s_0105_new7.rds") |>
-  subset_samples(!is.na(Phenotype))
-cc.study <- read_tsv("case_control_study_1112.txt")
-cc.study1 <- cc.study[cc.study$Sequencing_Type == "16S", ]
-##delect bad control(Table S2)
-cc.study2 <- cc.study1[!cc.study1$study %in% c(
-  "cc.study67", "cc.study11", "cc.study48", "cc.study5", "cc.study19"
-), ]
-## delect non-respiratory diseases
-cc.study3 <- cc.study2[!cc.study2$Case %in% c(
-  "Alcohol Abuse", "HIV Infection", "Granulomatosis with Polyangiitis",
-  "Parkinsonian Disorder", "Rheumatoid Arthritis", "Heart Failure",
-  "IGA Glomerulonephritis", "Membranous Glomerulonephritis",
-  "Atopic Dermatitis", "Laryngopharyngeal Reflux",
-  "Extremely Preterm Infant", "Immunoglobulin A Nephropathy",
-  "Otitis Media", "Otitis Media With Effusion", "Atopy",
-  "Diabetic Nephropathy", "Common Variable Immunodeficiency",
-  "Gastroesophageal Reflux Disease"
-), ]
-
-marker_tab <- read.csv("marker_list_95_confirm_0129_LASSO.csv")
-
-site <- "Sputum"
-disease1 <- "Tuberculosis"
-disease2 <- "Asthma"
-RF_NTREE <- 500
-
-prepare_clr <- function(counts, pseudocount = 0.5) {
-  counts <- as.matrix(counts)
-  storage.mode(counts) <- "double"
-  counts <- counts + pseudocount
-  gm <- exp(rowMeans(log(counts)))
-  log(counts / gm)
-}
-
-## union of marker
-marker_d1 <- marker_tab %>%
-  filter(Disease == disease1, Body_Site == site) %>%
-  pull(Taxa) %>%
-  unique()
-
-marker_d2 <- marker_tab %>%
-  filter(Disease == disease2, Body_Site == site) %>%
-  pull(Taxa) %>%
-  unique()
-
-marker_union <- union(marker_d1, marker_d2)
-
-cat("N marker", disease1, "=", length(marker_d1), "\n")
-cat("N marker", disease2, "=", length(marker_d2), "\n")
-cat("N union markers =", length(marker_union), "\n")
-
-if (length(marker_union) < 2) {
-  stop("Marker union < 2 ")
-}
-
-cc.study_use <- cc.study3 %>%
-  filter(
-    Body_Site == site,
-    Case %in% c(disease1, disease2)
-  )
-
-study_d1 <- cc.study_use %>%
-  filter(Case == disease1) %>%
-  pull(study) %>%
-  unique()
-
-study_d2 <- cc.study_use %>%
-  filter(Case == disease2) %>%
-  pull(study) %>%
-  unique()
-
-cat("N studies", disease1, "=", length(study_d1), "\n")
-cat("N studies", disease2, "=", length(study_d2), "\n")
-
-if (length(study_d1) < 1 || length(study_d2) < 1) {
-  stop("no study")
-}
-
-build_two_disease_case_dataset <- function(
-    disease1,
-    disease2,
-    site,
-    ps.16s,
-    cc.study_sub
-) {
-  list_otu <- list()
-  study_all <- cc.study_sub %>%
-    filter(Case %in% c(disease1, disease2), Body_Site == site) %>%
-    pull(study) %>%
-    unique()
-  for (sid in study_all) {
-    row_info <- cc.study_sub %>% filter(study == sid)
-    if (nrow(row_info) == 0) next
-    current_case <- row_info$Case[1]
-    current_project <- row_info$Project_ID[1]
-    runs <- microbiome::meta(ps.16s) %>%
-      filter(
-        Body_Site == site,
-        Project_ID == current_project,
-        Phenotype == current_case
-      ) %>%
-      pull(Run)
-    if (length(runs) == 0) next
-    ps_sub <- prune_samples(runs, ps.16s)
-    otu_sub <- as.data.frame(t(as.matrix(otu_table(ps_sub))))
-    meta_sub <- data.frame(sample_data(ps_sub), check.names = FALSE)
-    otu_sub$StudyID <- sid
-    otu_sub$Disease <- current_case
-    otu_sub$Y <- ifelse(current_case == disease1, 1, 0)
-    list_otu[[sid]] <- otu_sub
-  }
-  if (length(list_otu) == 0) {
-    return(NULL)
-  }
-  full_data <- bind_rows(list_otu) %>% tidyr::replace_na(as.list(rep(0, ncol(bind_rows(list_otu)))))
-  if (!all(c("StudyID", "Disease", "Y") %in% colnames(full_data))) {
-    return(NULL)
-  }
-  X_counts <- full_data %>% select(-StudyID, -Disease, -Y)
-  X_counts <- X_counts[, colSums(X_counts) > 0, drop = FALSE]
-  if (ncol(X_counts) < 2) {
-    return(NULL)
-  }
-  list(
-    X_counts = X_counts,
-    Y = full_data$Y,
-    Disease = full_data$Disease,
-    StudyID = full_data$StudyID,
-    SampleInfo = full_data %>% select(StudyID, Disease, Y)
-  )
-}
-dataset_obj <- build_two_disease_case_dataset(
-  disease1 = disease1,
-  disease2 = disease2,
-  site = site,
-  ps.16s = ps.16s,
-  cc.study_sub = cc.study_use
-)
-if (is.null(dataset_obj)) {
-  stop("Failed to construct the TB vs Asthma dataset")
-}
-X_counts_all <- dataset_obj$X_counts
-Y_all <- dataset_obj$Y
-Study_all <- dataset_obj$StudyID
-Disease_all <- dataset_obj$Disease
-cat("Total samples =", nrow(X_counts_all), "\n")
-print(table(Disease_all))
-print(table(Study_all, Disease_all))
-
-features_use <- intersect(marker_union, colnames(X_counts_all))
-cat("N usable union markers =", length(features_use), "\n")
-if (length(features_use) < 2) {
-  stop("marker < 2")
-}
-X_clr_all <- prepare_clr(X_counts_all)
-
-##  Pairwise leave-one-out:
-##  Each time, leave out 1 TB study + 1 Asthma study
-study_pairs <- expand.grid(
-  TB_Study = study_d1,
-  Asthma_Study = study_d2,
-  stringsAsFactors = FALSE
-)
-
-print(study_pairs)
-
-##random forest
-run_pair_loso_simple_rf <- function(
-    X_clr_all,
-    Y_all,
-    Study_all,
-    features,
-    tb_study,
-    asthma_study,
-    ntree = 500
-) {
-  test_studies <- c(tb_study, asthma_study)
-  test_idx <- which(Study_all %in% test_studies)
-  train_idx <- which(!(Study_all %in% test_studies))
-  X_train <- X_clr_all[train_idx, features, drop = FALSE]
-  Y_train <- Y_all[train_idx]
-  X_test <- X_clr_all[test_idx, features, drop = FALSE]
-  Y_test <- Y_all[test_idx]
-  Study_test <- Study_all[test_idx]
-  if (length(unique(Y_train)) < 2 || length(unique(Y_test)) < 2) {
-    return(data.frame(
-      TB_Study = tb_study,
-      Asthma_Study = asthma_study,
-      N_Features = length(features),
-      N_Train = length(Y_train),
-      N_Test = length(Y_test),
-      N_Test_TB = sum(Y_test == 1),
-      N_Test_Asthma = sum(Y_test == 0),
-      AUC = NA,
-      Accuracy = NA,
-      Balanced_Accuracy = NA
-    ))
-  }
-  rf_model <- randomForest(
-    x = X_train,
-    y = factor(Y_train, levels = c("0", "1")),
-    ntree = ntree
-  )
-  prob <- predict(rf_model, X_test, type = "prob")[, "1"]
-  pred <- ifelse(prob >= 0.5, 1, 0)
-  auc_val <- as.numeric(pROC::auc(Y_test, prob))
-  acc_val <- mean(pred == Y_test)
-  cm <- table(
-    factor(pred, levels = c(0, 1)),
-    factor(Y_test, levels = c(0, 1))
-  )
-  sens <- ifelse(cm[2, 2] + cm[1, 2] > 0,
-                 cm[2, 2] / (cm[2, 2] + cm[1, 2]), NA)
-  spec <- ifelse(cm[1, 1] + cm[2, 1] > 0,
-                 cm[1, 1] / (cm[1, 1] + cm[2, 1]), NA)
-  bal_acc <- mean(c(sens, spec), na.rm = TRUE)
-  data.frame(
-    TB_Study = tb_study,
-    Asthma_Study = asthma_study,
-    N_Features = length(features),
-    N_Train = length(Y_train),
-    N_Test = length(Y_test),
-    N_Test_TB = sum(Y_test == 1),
-    N_Test_Asthma = sum(Y_test == 0),
-    AUC = auc_val,
-    Accuracy = acc_val,
-    Balanced_Accuracy = bal_acc
-  )
-}
-
-pair_results <- vector("list", nrow(study_pairs))
-
-for (i in seq_len(nrow(study_pairs))) {
-  tb_study_i <- study_pairs$TB_Study[i]
-  asthma_study_i <- study_pairs$Asthma_Study[i]
-  
-  cat("Running pair:", tb_study_i, "vs", asthma_study_i, "\n")
-  
-  pair_results[[i]] <- run_pair_loso_simple_rf(
-    X_clr_all = X_clr_all,
-    Y_all = Y_all,
-    Study_all = Study_all,
-    features = features_use,
-    tb_study = tb_study_i,
-    asthma_study = asthma_study_i,
-    ntree = RF_NTREE
-  )
-}
-pair_results_df <- bind_rows(pair_results)
-print(pair_results_df)
-
-summary_result <- pair_results_df %>%
-  summarise(
-    Disease_1 = disease1,
-    Disease_2 = disease2,
-    Body_Site = site,
-    N_TB_Studies = length(unique(study_pairs$TB_Study)),
-    N_Asthma_Studies = length(unique(study_pairs$Asthma_Study)),
-    N_Pairs = n(),
-    N_Features = first(N_Features),
-    Mean_AUC = mean(AUC, na.rm = TRUE),
-    SD_AUC = sd(AUC, na.rm = TRUE),
-    Mean_Accuracy = mean(Accuracy, na.rm = TRUE),
-    SD_Accuracy = sd(Accuracy, na.rm = TRUE),
-    Mean_Balanced_Accuracy = mean(Balanced_Accuracy, na.rm = TRUE),
-    SD_Balanced_Accuracy = sd(Balanced_Accuracy, na.rm = TRUE)
-  )
-
-print(summary_result)
-
-write.csv(
-  pair_results_df,
-  "TB_vs_Asthma_Sputum_pair_leave_one_study_results.csv",
-  row.names = FALSE
-)
-write.csv(
-  summary_result,
-  "TB_vs_Asthma_Sputum_pair_leave_one_study_summary.csv",
-  row.names = FALSE
-)
-message("Done!")
-
-
-
-################TB vs AS  vs Control############
-######### TB vs AS  vs Control     random forest
-set.seed(123)
-target_site <- "Sputum"
-
-## target study
-get_target_studies <- function(disease_name, target_site = "Sputum") {
-  if (disease_name == "Tuberculosis") {
-    study_ids <- cc.study %>%
-      filter(
-        Case == "Tuberculosis",
-        Sequencing_Type == "16S",
-        Body_Site == target_site
-      ) %>%
-      pull(study)
-    study_ids <- setdiff(study_ids, c("cc.study45", "cc.study67", "cc.study11"))
-    
-  } else if (disease_name == "Asthma") {
-    study_ids <- cc.study %>%
-      filter(
-        Case == "Asthma",
-        Sequencing_Type == "16S",
-        Body_Site == target_site
-      ) %>%
-      pull(study)
-    study_ids <- setdiff(study_ids, c("cc.study45"))
-    
-  } else {
-    study_ids <- character(0)
-  }
-  
-  unique(study_ids)
-}
-
-tb_studies <- get_target_studies("Tuberculosis", target_site)
-asthma_studies <- get_target_studies("Asthma", target_site)
-all_target_studies <- unique(c(tb_studies, asthma_studies))
-
-cat("TB studies:", length(tb_studies), "\n")
-print(tb_studies)
-cat("Asthma studies:", length(asthma_studies), "\n")
-print(asthma_studies)
-cat("All target studies:", length(all_target_studies), "\n")
-
-if (length(tb_studies) < 2 || length(asthma_studies) < 2) {
-  stop("Insufficient number of sputum studies for TB or Asthma; pairwise pseudo-LOSO cannot be performed")
-}
-
-fixed_markers_tb <- marker_tab %>%
-  filter(Disease == "Tuberculosis", Body_Site == target_site) %>%
-  pull(Taxa) %>%
-  unique()
-
-fixed_markers_asthma <- marker_tab %>%
-  filter(Disease == "Asthma", Body_Site == target_site) %>%
-  pull(Taxa) %>%
-  unique()
-
-fixed_markers <- unique(c(fixed_markers_tb, fixed_markers_asthma))
-
-cat("Fixed TB markers:", length(fixed_markers_tb), "\n")
-cat("Fixed Asthma markers:", length(fixed_markers_asthma), "\n")
-cat("Fixed union markers:", length(fixed_markers), "\n")
-
-if (length(fixed_markers) < 5) {
-  stop("Too few fixed markers; unable to continue the analysis")
-}
-
-fixed_marker_df <- data.frame(
-  Taxa = fixed_markers,
-  Marker_Source = ifelse(
-    fixed_markers %in% fixed_markers_tb & fixed_markers %in% fixed_markers_asthma, "Both",
-    ifelse(fixed_markers %in% fixed_markers_tb, "TB", "Asthma")
-  )
-)
-
-test_pairs <- expand.grid(
-  TB_Study = tb_studies,
-  Asthma_Study = asthma_studies,
-  stringsAsFactors = FALSE
-)
-
-cat("Total test pairs:", nrow(test_pairs), "\n")
-
-
-get_ps_data <- function(study_ids) {
-  if (length(study_ids) == 0) return(NULL)
-  
-  run_list <- list()
-  
-  for (sid in study_ids) {
-    row_info <- cc.study %>% filter(study == sid)
-    if (nrow(row_info) == 0) next
-    
-    current_case <- row_info$Case[1]
-    current_control <- row_info$Control[1]
-    current_project <- row_info$Project_ID[1]
-    current_site <- row_info$Body_Site[1]
-    
-    runs <- microbiome::meta(ps.16s) %>%
-      filter(
-        Body_Site == current_site,
-        Project_ID == current_project,
-        Phenotype %in% c(current_case, current_control)
-      ) %>%
-      pull(Run)
-    
-    if (length(runs) == 0) next
-    run_list[[sid]] <- runs
-  }
-  
-  all_runs <- unique(unlist(run_list))
-  if (length(all_runs) == 0) return(NULL)
-  
-  ps_sub <- prune_samples(all_runs, ps.16s)
-  otu <- as.data.frame(t(as.matrix(otu_table(ps_sub))))
-  
-  return(list(
-    otu = otu,
-    runs = rownames(otu)
-  ))
-}
-
-
-## Control / TB / Asthma
-build_multiclass_label <- function(sample_ids, ps_obj) {
-  meta_raw <- microbiome::meta(ps_obj) %>%
-    filter(Run %in% sample_ids) %>%
-    select(Run, Disease = Phenotype)
-  
-  meta_raw <- meta_raw[match(sample_ids, meta_raw$Run), ]
-  
-  y <- ifelse(meta_raw$Disease == "Tuberculosis", "TB",
-              ifelse(meta_raw$Disease == "Asthma", "Asthma", "Control"))
-  
-  factor(y, levels = c("Control", "TB", "Asthma"))
-}
-
-calc_multiclass_metrics <- function(pred, truth) {
-  pred <- factor(pred, levels = c("Control", "TB", "Asthma"))
-  truth <- factor(truth, levels = c("Control", "TB", "Asthma"))
-  
-  cm <- table(Pred = pred, Truth = truth)
-  all_classes <- c("Control", "TB", "Asthma")
-  
-  if (!all(all_classes %in% rownames(cm))) {
-    missing_rows <- setdiff(all_classes, rownames(cm))
-    for (mr in missing_rows) {
-      cm <- rbind(cm, setNames(rep(0, ncol(cm)), colnames(cm)))
-      rownames(cm)[nrow(cm)] <- mr
-    }
-  }
-  
-  if (!all(all_classes %in% colnames(cm))) {
-    missing_cols <- setdiff(all_classes, colnames(cm))
-    for (mc in missing_cols) {
-      cm <- cbind(cm, rep(0, nrow(cm)))
-      colnames(cm)[ncol(cm)] <- mc
-    }
-  }
-  
-  cm <- cm[all_classes, all_classes, drop = FALSE]
-  
-  overall_acc <- sum(diag(cm)) / sum(cm)
-  
-  recall_vec <- c()
-  precision_vec <- c()
-  f1_vec <- c()
-  class_acc_vec <- c()
-  
-  for (cls in all_classes) {
-    tp <- cm[cls, cls]
-    fn <- sum(cm[, cls]) - tp
-    fp <- sum(cm[cls, ]) - tp
-    
-    recall_i <- ifelse((tp + fn) == 0, NA, tp / (tp + fn))
-    precision_i <- ifelse((tp + fp) == 0, NA, tp / (tp + fp))
-    f1_i <- ifelse(
-      is.na(recall_i) || is.na(precision_i) || (recall_i + precision_i) == 0,
-      NA,
-      2 * recall_i * precision_i / (recall_i + precision_i)
-    )
-    
-    class_acc_i <- recall_i
-    
-    recall_vec[cls] <- recall_i
-    precision_vec[cls] <- precision_i
-    f1_vec[cls] <- f1_i
-    class_acc_vec[cls] <- class_acc_i
-  }
-  
-  list(
-    confusion_matrix = cm,
-    accuracy = overall_acc,
-    macro_recall = mean(recall_vec, na.rm = TRUE),
-    macro_precision = mean(precision_vec, na.rm = TRUE),
-    macro_f1 = mean(f1_vec, na.rm = TRUE),
-    class_accuracy_by_class = class_acc_vec,
-    recall_by_class = recall_vec,
-    precision_by_class = precision_vec,
-    f1_by_class = f1_vec
-  )
-}
-
-##pairwise pseudo-LOSO
-pair_results_fixed <- list()
-pair_confusions_fixed <- list()
-
-for (i in seq_len(nrow(test_pairs))) {
-  
-  tb_test <- test_pairs$TB_Study[i]
-  asthma_test <- test_pairs$Asthma_Study[i]
-  
-  test_studies <- c(tb_test, asthma_test)
-  train_studies <- setdiff(all_target_studies, test_studies)
-  
-  cat("\n====================================================\n")
-  cat("Pair", i, "\n")
-  cat("Test TB study:", tb_test, "\n")
-  cat("Test Asthma study:", asthma_test, "\n")
-  cat("Train studies:", length(train_studies), "\n")
-  
-  train_data <- get_ps_data(train_studies)
-  test_data  <- get_ps_data(test_studies)
-  
-  if (is.null(train_data) || is.null(test_data)) {
-    cat("Skip: failed to load train/test data.\n")
-    next
-  }
-  
-  X_train_all <- prepare_clr(train_data$otu)
-  X_test_all  <- prepare_clr(test_data$otu)
-  
-  valid_feats <- intersect(fixed_markers, intersect(colnames(X_train_all), colnames(X_test_all)))
-  
-  cat("Fixed valid markers:", length(valid_feats), "\n")
-  
-  if (length(valid_feats) < 5) {
-    cat("Skip: too few valid markers after intersection.\n")
-    next
-  }
-  
-  X_train <- X_train_all[, valid_feats, drop = FALSE]
-  X_test  <- X_test_all[, valid_feats, drop = FALSE]
-  
-  Y_train <- build_multiclass_label(rownames(X_train), ps.16s)
-  Y_test  <- build_multiclass_label(rownames(X_test), ps.16s)
-  
-  cat("Train label counts:\n")
-  print(table(Y_train))
-  cat("Test label counts:\n")
-  print(table(Y_test))
-  
-  if (length(unique(Y_train)) < 3) {
-    cat("Skip: training set does not contain all 3 classes.\n")
-    next
-  }
-  
-  if (!all(c("TB", "Asthma") %in% unique(as.character(Y_test)))) {
-    cat("Skip: test set missing TB or Asthma.\n")
-    next
-  }
-  
- 
-  ## random forest
-  rf_model <- randomForest(
-    x = X_train,
-    y = Y_train,
-    ntree = 500,
-    importance = TRUE
-  )
-  
-  pred_test <- predict(rf_model, X_test, type = "class")
-  prob_test <- predict(rf_model, X_test, type = "prob")
-  
-  prob_test <- prob_test[, levels(Y_test), drop = FALSE]
-  
-  metric_res <- calc_multiclass_metrics(pred_test, Y_test)
-  
-  roc_test <- pROC::multiclass.roc(
-    response = Y_test,
-    predictor = prob_test
-  )
-  
-  multi_auc <- as.numeric(roc_test$auc)
-  
-  cat("Multiclass AUC:", round(multi_auc, 4), "\n")
-  cat("Overall Accuracy:", round(metric_res$accuracy, 4), "\n")
-  cat("Macro Recall:", round(metric_res$macro_recall, 4), "\n")
-  cat("Macro Precision:", round(metric_res$macro_precision, 4), "\n")
-  cat("Macro F1:", round(metric_res$macro_f1, 4), "\n")
-  
-  cat("Class Accuracy - Control:", round(metric_res$class_accuracy_by_class["Control"], 4), "\n")
-  cat("Class Accuracy - TB:", round(metric_res$class_accuracy_by_class["TB"], 4), "\n")
-  cat("Class Accuracy - Asthma:", round(metric_res$class_accuracy_by_class["Asthma"], 4), "\n")
-  
-  print(metric_res$confusion_matrix)
-  pair_results_fixed[[length(pair_results_fixed) + 1]] <- data.frame(
-    Pair_ID = i,
-    Body_Site = target_site,
-    TB_Test_Study = tb_test,
-    Asthma_Test_Study = asthma_test,
-    N_Train_Studies = length(train_studies),
-    N_Test_Studies = length(test_studies),
-    N_Fixed_Markers = length(valid_feats),
-    
-    Multiclass_AUC = multi_auc,
-    Accuracy = metric_res$accuracy,
-    Macro_Recall = metric_res$macro_recall,
-    Macro_Precision = metric_res$macro_precision,
-    Macro_F1 = metric_res$macro_f1,
-    
-    Class_Accuracy_Control = unname(metric_res$class_accuracy_by_class["Control"]),
-    Class_Accuracy_TB = unname(metric_res$class_accuracy_by_class["TB"]),
-    Class_Accuracy_Asthma = unname(metric_res$class_accuracy_by_class["Asthma"]),
-    
-    Recall_Control = unname(metric_res$recall_by_class["Control"]),
-    Recall_TB = unname(metric_res$recall_by_class["TB"]),
-    Recall_Asthma = unname(metric_res$recall_by_class["Asthma"]),
-    
-    Precision_Control = unname(metric_res$precision_by_class["Control"]),
-    Precision_TB = unname(metric_res$precision_by_class["TB"]),
-    Precision_Asthma = unname(metric_res$precision_by_class["Asthma"]),
-    
-    F1_Control = unname(metric_res$f1_by_class["Control"]),
-    F1_TB = unname(metric_res$f1_by_class["TB"]),
-    F1_Asthma = unname(metric_res$f1_by_class["Asthma"])
-  )
-  
-  cm_df <- as.data.frame(metric_res$confusion_matrix)
-  cm_df$Pair_ID <- i
-  cm_df$TB_Test_Study <- tb_test
-  cm_df$Asthma_Test_Study <- asthma_test
-  pair_confusions_fixed[[length(pair_confusions_fixed) + 1]] <- cm_df
-}
-
-pair_result_fixed_df <- bind_rows(pair_results_fixed)
-pair_confusion_fixed_df <- bind_rows(pair_confusions_fixed)
-
-summary_pair_fixed_result <- pair_result_fixed_df %>%
-  summarise(
-    N_Pairs = n(),
-    
-    Mean_Fixed_Markers = mean(N_Fixed_Markers, na.rm = TRUE),
-    SD_Fixed_Markers = sd(N_Fixed_Markers, na.rm = TRUE),
-    
-    Mean_Multiclass_AUC = mean(Multiclass_AUC, na.rm = TRUE),
-    SD_Multiclass_AUC = sd(Multiclass_AUC, na.rm = TRUE),
-    
-    Mean_Accuracy = mean(Accuracy, na.rm = TRUE),
-    SD_Accuracy = sd(Accuracy, na.rm = TRUE),
-    
-    Mean_Macro_Recall = mean(Macro_Recall, na.rm = TRUE),
-    SD_Macro_Recall = sd(Macro_Recall, na.rm = TRUE),
-    
-    Mean_Macro_Precision = mean(Macro_Precision, na.rm = TRUE),
-    SD_Macro_Precision = sd(Macro_Precision, na.rm = TRUE),
-    
-    Mean_Macro_F1 = mean(Macro_F1, na.rm = TRUE),
-    SD_Macro_F1 = sd(Macro_F1, na.rm = TRUE),
-    
-    Mean_Class_Accuracy_Control = mean(Class_Accuracy_Control, na.rm = TRUE),
-    SD_Class_Accuracy_Control = sd(Class_Accuracy_Control, na.rm = TRUE),
-    
-    Mean_Class_Accuracy_TB = mean(Class_Accuracy_TB, na.rm = TRUE),
-    SD_Class_Accuracy_TB = sd(Class_Accuracy_TB, na.rm = TRUE),
-    
-    Mean_Class_Accuracy_Asthma = mean(Class_Accuracy_Asthma, na.rm = TRUE),
-    SD_Class_Accuracy_Asthma = sd(Class_Accuracy_Asthma, na.rm = TRUE),
-    
-    Mean_F1_Control = mean(F1_Control, na.rm = TRUE),
-    Mean_F1_TB = mean(F1_TB, na.rm = TRUE),
-    Mean_F1_Asthma = mean(F1_Asthma, na.rm = TRUE)
-  )
-
-cat("\n================ Final Fixed-Marker Pseudo-LOSO Summary ================\n")
-print(summary_pair_fixed_result)
-
-write.csv(
-  pair_result_fixed_df,
-  "sputum_tb_asthma_pairwise_pseudo_loso_fixed_marker_detail.csv",
-  row.names = FALSE
-)
-
-write.csv(
-  summary_pair_fixed_result,
-  "sputum_tb_asthma_pairwise_pseudo_loso_fixed_marker_summary.csv",
-  row.names = FALSE
-)
-message("Done!")
-
-
-
-
-############Disease vs Control################
-######## Disease vs Control     random forest
-site <- "Sputum"
-disease_vec <- c("Tuberculosis", "Asthma")
-RF_NTREE <- 500
-
-marker_union <- marker_tab %>%
-  filter(Disease %in% disease_vec, Body_Site == site) %>%
-  pull(Taxa) %>%
-  unique()
-cat("N union markers =", length(marker_union), "\n")
-if (length(marker_union) < 2) {
-  stop("marker < 2")
-}
-
-cc.study_use <- cc.study3 %>%
-  filter(
-    Body_Site == site,
-    Case %in% disease_vec
-  )
-
-tb_studies <- cc.study_use %>%
-  filter(Case == "Tuberculosis") %>%
-  pull(study) %>%
-  unique()
-
-asthma_studies <- cc.study_use %>%
-  filter(Case == "Asthma") %>%
-  pull(study) %>%
-  unique()
-
-cat("N TB studies =", length(tb_studies), "\n")
-cat("N Asthma studies =", length(asthma_studies), "\n")
-
-if (length(tb_studies) < 1 || length(asthma_studies) < 1) {
-  stop("Insufficient number of TB or Asthma studies")
-}
-
-build_disease_vs_health_dataset <- function(
-    disease_vec,
-    site,
-    ps.16s,
-    cc.study_sub
-) {
-  list_otu <- list()
-  study_all <- cc.study_sub %>%
-    filter(Case %in% disease_vec, Body_Site == site) %>%
-    pull(study) %>%
-    unique()
-  for (sid in study_all) {
-    row_info <- cc.study_sub %>% filter(study == sid)
-    if (nrow(row_info) == 0) next
-    current_case <- row_info$Case[1]
-    current_control <- row_info$Control[1]
-    current_project <- row_info$Project_ID[1]
-    runs <- microbiome::meta(ps.16s) %>%
-      filter(
-        Body_Site == site,
-        Project_ID == current_project,
-        Phenotype %in% c(current_case, current_control)
-      ) %>%
-      pull(Run)
-    if (length(runs) == 0) next
-    ps_sub <- prune_samples(runs, ps.16s)
-    otu_sub <- as.data.frame(t(as.matrix(otu_table(ps_sub))))
-    meta_sub <- data.frame(sample_data(ps_sub), check.names = FALSE)
-    otu_sub$StudyID <- sid
-    otu_sub$Project_ID <- current_project
-    otu_sub$Phenotype <- meta_sub$Phenotype
-    otu_sub$Disease_Group <- ifelse(meta_sub$Phenotype == current_case, "Disease", "Health")
-    otu_sub$Y <- ifelse(meta_sub$Phenotype == current_case, 1, 0)
-    list_otu[[sid]] <- otu_sub
-  }
-  if (length(list_otu) == 0) {
-    return(NULL)
-  }
-  full_data <- bind_rows(list_otu) %>% replace(is.na(.), 0)
-  if (!all(c("StudyID", "Project_ID", "Phenotype", "Disease_Group", "Y") %in% colnames(full_data))) {
-    return(NULL)
-  }
-  X_counts <- full_data %>%
-    select(-StudyID, -Project_ID, -Phenotype, -Disease_Group, -Y)
-  X_counts <- X_counts[, colSums(X_counts) > 0, drop = FALSE]
-  if (ncol(X_counts) < 2) {
-    return(NULL)
-  }
-  list(
-    X_counts = X_counts,
-    Y = full_data$Y,
-    StudyID = full_data$StudyID,
-    Project_ID = full_data$Project_ID,
-    Phenotype = full_data$Phenotype,
-    Disease_Group = full_data$Disease_Group,
-    SampleInfo = full_data %>%
-      select(StudyID, Project_ID, Phenotype, Disease_Group, Y)
-  )
-}
-dataset_obj <- build_disease_vs_health_dataset(
-  disease_vec = disease_vec,
-  site = site,
-  ps.16s = ps.16s,
-  cc.study_sub = cc.study_use
-)
-if (is.null(dataset_obj)) {
-  stop("Failed to construct the TB vs Asthma dataset")
-}
-X_counts_all <- dataset_obj$X_counts
-Y_all <- dataset_obj$Y
-Study_all <- dataset_obj$StudyID
-Project_all <- dataset_obj$Project_ID
-Disease_group_all <- dataset_obj$Disease_Group
-cat("Total samples =", nrow(X_counts_all), "\n")
-print(table(Disease_group_all))
-print(table(Study_all, Disease_group_all))
-
-features_use <- intersect(marker_union, colnames(X_counts_all))
-cat("N usable markers =", length(features_use), "\n")
-
-if (length(features_use) < 2) {
-  stop("marker < 2")
-}
-
-X_clr_all <- prepare_clr(X_counts_all)
-
-## Each time, leave out:
-## - 1 TB study
-## - 1 Asthma study
-## The Healthy samples in the test set are from the projects corresponding to these two studies
-study_pairs <- expand.grid(
-  TB_Study = tb_studies,
-  Asthma_Study = asthma_studies,
-  stringsAsFactors = FALSE
-)
-print(study_pairs)
-
-## random forest
-run_pair_leaveout_disease_vs_health <- function(
-    X_clr_all,
-    Y_all,
-    Study_all,
-    Project_all,
-    cc.study_sub,
-    features,
-    tb_study,
-    asthma_study,
-    ntree = 500
-) {
-  test_studies <- c(tb_study, asthma_study)
-  test_projects <- cc.study_sub %>%
-    filter(study %in% test_studies) %>%
-    pull(Project_ID) %>%
-    unique()
-  test_idx <- which(
-    (Study_all %in% test_studies) |
-      (Y_all == 0 & Project_all %in% test_projects)
-  )
-  train_idx <- setdiff(seq_len(nrow(X_clr_all)), test_idx)
-  X_train <- X_clr_all[train_idx, features, drop = FALSE]
-  Y_train <- Y_all[train_idx]
-  X_test <- X_clr_all[test_idx, features, drop = FALSE]
-  Y_test <- Y_all[test_idx]
-  if (length(unique(Y_train)) < 2 || length(unique(Y_test)) < 2) {
-    return(data.frame(
-      TB_Study = tb_study,
-      Asthma_Study = asthma_study,
-      N_Features = length(features),
-      N_Train = length(Y_train),
-      N_Test = length(Y_test),
-      N_Test_Disease = sum(Y_test == 1),
-      N_Test_Health = sum(Y_test == 0),
-      AUC = NA,
-      Accuracy = NA,
-      Balanced_Accuracy = NA
-    ))
-  }
-  rf_model <- randomForest(
-    x = X_train,
-    y = factor(Y_train, levels = c("0", "1")),
-    ntree = ntree
-  )
-  prob <- predict(rf_model, X_test, type = "prob")[, "1"]
-  pred <- ifelse(prob >= 0.5, 1, 0)
-  auc_val <- as.numeric(pROC::auc(Y_test, prob))
-  acc_val <- mean(pred == Y_test)
-  cm <- table(
-    factor(pred, levels = c(0, 1)),
-    factor(Y_test, levels = c(0, 1))
-  )
-  sens <- ifelse(cm[2, 2] + cm[1, 2] > 0,
-                 cm[2, 2] / (cm[2, 2] + cm[1, 2]), NA)
-  spec <- ifelse(cm[1, 1] + cm[2, 1] > 0,
-                 cm[1, 1] / (cm[1, 1] + cm[2, 1]), NA)
-  bal_acc <- mean(c(sens, spec), na.rm = TRUE)
-  data.frame(
-    TB_Study = tb_study,
-    Asthma_Study = asthma_study,
-    N_Features = length(features),
-    N_Train = length(Y_train),
-    N_Test = length(Y_test),
-    N_Test_Disease = sum(Y_test == 1),
-    N_Test_Health = sum(Y_test == 0),
-    AUC = auc_val,
-    Accuracy = acc_val,
-    Balanced_Accuracy = bal_acc
-  )
-}
-
-pair_results <- vector("list", nrow(study_pairs))
-
-for (i in seq_len(nrow(study_pairs))) {
-  tb_study_i <- study_pairs$TB_Study[i]
-  asthma_study_i <- study_pairs$Asthma_Study[i]
-  
-  cat("Running pair:", tb_study_i, "+", asthma_study_i, "\n")
-  
-  pair_results[[i]] <- run_pair_leaveout_disease_vs_health(
-    X_clr_all = X_clr_all,
-    Y_all = Y_all,
-    Study_all = Study_all,
-    Project_all = Project_all,
-    cc.study_sub = cc.study_use,
-    features = features_use,
-    tb_study = tb_study_i,
-    asthma_study = asthma_study_i,
-    ntree = RF_NTREE
-  )
-}
-
-pair_results_df <- bind_rows(pair_results)
-
-print(pair_results_df)
-
-summary_result <- pair_results_df %>%
-  summarise(
-    Body_Site = site,
-    Disease_Set = paste(disease_vec, collapse = "_plus_"),
-    N_TB_Studies = length(unique(study_pairs$TB_Study)),
-    N_Asthma_Studies = length(unique(study_pairs$Asthma_Study)),
-    N_Pairs = n(),
-    N_Features = first(N_Features),
-    Mean_AUC = mean(AUC, na.rm = TRUE),
-    SD_AUC = sd(AUC, na.rm = TRUE),
-    Mean_Accuracy = mean(Accuracy, na.rm = TRUE),
-    SD_Accuracy = sd(Accuracy, na.rm = TRUE),
-    Mean_Balanced_Accuracy = mean(Balanced_Accuracy, na.rm = TRUE),
-    SD_Balanced_Accuracy = sd(Balanced_Accuracy, na.rm = TRUE)
-  )
-
-print(summary_result)
-
-write.csv(
-  pair_results_df,
-  "TB_Asthma_vs_Health_Sputum_pair_leaveout_results.csv",
-  row.names = FALSE
-)
-write.csv(
-  summary_result,
-  "TB_Asthma_vs_Health_Sputum_pair_leaveout_summary.csv",
-  row.names = FALSE
-)
-message("Done!")
-
-
-
-
+pB <- ggplot(bar_data,aes(x=proportion,y=pair,fill=category)) +
+  geom_col(width=.46) +
+  scale_fill_manual(values=category_colors,breaks=categories,drop=FALSE) +
+  scale_x_continuous(labels=function(x)sprintf("%.0f",100*x),
+                     breaks=seq(0,1,.25),limits=c(0,1),expand=c(0,0)) +
+  labs(tag="B",x="Proportion (%)",y=NULL,fill=NULL) +
+  theme_bw(base_size=13) +
+  theme(panel.grid.major.y=element_blank(),
+        plot.tag=element_text(face="bold",size=22),
+        legend.position="bottom") +
+  guides(fill=guide_legend(nrow=3,byrow=TRUE))
+
+perf_plot <- performance_summary |>
+  mutate(task=factor(task,levels=tasks)) |>
+  pivot_longer(c(mean_AUC,mean_ACC),names_to="metric",values_to="value")
+
+###Fig5C
+pC <- ggplot(perf_plot,aes(x=task,y=value,fill=metric)) +
+  geom_col(position=position_dodge(.7),width=.5,na.rm=TRUE) +
+  geom_text(aes(label=ifelse(is.finite(value),sprintf("%.2f",value),"NA")),
+            position=position_dodge(.7),vjust=-.2,size=4.4,na.rm=TRUE) +
+  scale_fill_manual(values=c(mean_AUC="#385B91",mean_ACC="#B65F63"),
+                    labels=c(mean_AUC="Mean AUC",mean_ACC="Mean ACC")) +
+  coord_cartesian(ylim=c(0,1.05)) +
+  labs(tag="C",x=NULL,y="Performance score",fill=NULL) +
+  theme_bw(base_size=13) +
+  theme(axis.text.x=element_text(angle=18,hjust=1),
+        plot.tag=element_text(face="bold",size=22),legend.position="bottom")
+
+save_figure(pA,"Figure5_A",10,7)
+save_figure(pB,"Figure5_B",8,8)
+save_figure(pC,"Figure5_C_pseudo_LOSO",8,8)
+save_figure(pA/(pB+pC),"Figure5_ABC_pseudo_LOSO",14,12)
